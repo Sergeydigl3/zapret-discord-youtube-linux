@@ -14,7 +14,7 @@ clear
 echo -e "Unified Auto Tune ${GREEN}v$VERSION${NC}\n"
 echo -e "Перед использованием ${RED}НАСТОЯТЕЛЬНО РЕКОМЕНДУЕТСЯ ОТКЛЮЧИТЬ ВСЕ СРЕДСТВА ОБХОДА БЛОКИРОВОК${NC}"
 echo -e "Скрипт предназначен для ${BLUE}поверхностной${NC} проверки стратегий"
-echo -e "Для Youtube рекомендуется использовать ${GREEN}auto_tune.youtube.sh${NC}"
+echo -e "Для Youtube рекомендуется использовать ${GREEN}auto_tune_youtube.sh${NC}"
 echo -e "Скрипт отключает ipset на время проверки ${RED}автоматически${NC}\n"
 
 # Переменные
