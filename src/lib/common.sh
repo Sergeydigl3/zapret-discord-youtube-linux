@@ -184,6 +184,11 @@ setup_repository() {
         touch "$user_lists_dir/ipset-exclude-user.txt"
         touch "$user_lists_dir/list-general-user.txt"
         touch "$user_lists_dir/list-exclude-user.txt"
+        # Keep the YouTube video CDN in the default user list so a fresh
+        # install works with strategies that include list-general-user.txt.
+        if ! grep -q "^googlevideo\.com$" "$user_lists_dir/list-general-user.txt"; then
+            echo "googlevideo.com" >> "$user_lists_dir/list-general-user.txt"
+        fi
 
         # Делаем файлы читаемыми для всех (nfqws запускается под nobody)
         chmod 644 "$user_lists_dir/ipset-exclude-user.txt"
