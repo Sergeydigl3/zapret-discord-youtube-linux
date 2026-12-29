@@ -14,13 +14,21 @@ let
   stateDir = cfg.stateDir;
   adapter = "${observerPkg}/bin/zapret-observer-nix-adapter";
   adapterState = "${stateDir}/nix";
+  # The Observer core lives at the repository root (observer/), two levels up
+  # from this nix/ directory.  Refuse the bare path: copy of contrib/nix where
+  # ../.. escapes the flake source (pure-eval pathExists is false).
+  repoRoot = ../..;
+  observerSrc =
+    if builtins.pathExists (repoRoot + "/observer")
+    then repoRoot
+    else throw "zapret-observer: observer/ not found at ../.. from the module; use the flake from its git repository (dir=contrib/nix), not a standalone path: copy of contrib/nix";
 in {
   options.services.zapret-observer = {
     enable = lib.mkEnableOption "Observer v1 with the Nix delivery adapter";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.callPackage ./package.nix { observerSrc = ../..; };
+      default = pkgs.callPackage ./package.nix { inherit observerSrc; };
       defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { observerSrc = ../..; }";
       description = "Observer v1 package (with the Nix adapter).";
     };

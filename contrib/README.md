@@ -35,15 +35,27 @@ Each adapter has its own notes and tests:
 `metadata/layout.conf` with `masters = gentoo`, `thin-manifests = true`). The
 package is `net-misc/zapret-observer`.
 
-**SLOT scheme.** Each release gets its own `SLOT` (major.minor: `1.0.0` ->
-`1.0`), installed into its own path, so multiple Observer releases coexist:
+**SLOT scheme.** Each release gets its own `SLOT` equal to the **full package
+version** (`SLOT="${PV}"`: `1.0.0` -> SLOT `1.0.0`, `1.0.1` -> SLOT `1.0.1`), so
+patch releases are separate slots with separate paths and never replace each
+other; multiple Observer releases coexist:
 
 ```text
-/usr/libexec/zapret-observer/portage/<version>/          this slot's code + adapter
-/usr/libexec/zapret-observer/portage/<version>/observer   launcher entry for the slot
-/usr/share/zapret-observer/portage/<version>/meta.json    candidate metadata
+/usr/libexec/zapret-observer/portage/<version>/              slot dir
+/usr/libexec/zapret-observer/portage/<version>/observer      launcher entry (--version works)
+/usr/libexec/zapret-observer/portage/<version>/lib/observer/ importable package (__init__/core/cli)
+/usr/libexec/zapret-observer/portage/<version>/adapter/adapter.py
+/usr/libexec/zapret-observer/portage/<version>/SLOT          exact version
+/usr/share/zapret-observer/portage/<version>/meta.json       candidate metadata
 /var/lib/zapret-observer/observer-current -> .../portage/<version>   (launcher-owned)
 ```
+
+The overlay ships one ebuild per release (`zapret-observer-1.0.0.ebuild`,
+`zapret-observer-1.0.1.ebuild`), which proves the patch-level SLOT separation.
+The installed `<slot>/observer` imports `observer.cli` from its own slot's
+`lib/`, not from `PYTHONPATH`, and supports `--version`
+(`observer --version` -> `zapret-observer <version>`, rc 0) for the launcher
+self-test.
 
 **Install / update.**
 
@@ -60,7 +72,7 @@ is not restarted by a package transaction. The launcher self-tests the new slot
 and atomically moves `observer-current` only after the test passes. Keep the
 active slot out of `depclean`: have `net-misc/zapret-observer` in the world set
 (`emerge -n net-misc/zapret-observer`); pin a specific active slot with the
-slot-qualified atom `net-misc/zapret-observer:1.0` in `/var/lib/portage/world`.
+slot-qualified atom `net-misc/zapret-observer:1.0.0` in `/var/lib/portage/world`.
 `PORTAGE_SLOT_DEP` is not a Portage feature; `package.mask` only pins a version.
 
 **Operator commands.**
@@ -90,8 +102,11 @@ per slot): `discover`, `retain|prepare|select|release --ref-file|--ref-text|--ve
 
 **Open assumptions.** Launcher/observer systemd units are launcher-owned and not
 shipped by this ebuild yet; `observer-current` is the launcher-owned pointer;
-the launcher self-test hook is launcher-owned. SLOT granularity is major.minor
-even though the design text also mentions `SLOT=0` (TASK's per-release slot wins).
+the launcher self-test hook is launcher-owned. SLOT granularity is the full
+package version (`SLOT="${PV}"`), even though the design text also mentions
+`SLOT=0` (TASK's per-release slot wins). Observer delivery (discover/retain/
+prepare/select) is a separate step by the launcher; zapret activation does not
+call the adapter.
 
 ## pacman (Arch Linux)
 

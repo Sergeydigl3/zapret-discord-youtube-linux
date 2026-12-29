@@ -315,20 +315,25 @@ class Observer:
         return "unknown", "no_data"
 
     def status(self):
-        self._ensure()
-        try:
-            recovered = self.state.recover()
-        except RecoveryFailed as exc:
-            recovered = {"recovered": False, "error": exc.message}
+        """Report state without mutating the store.
+
+        ``status`` is safe to run unprivileged at any time: it creates no
+        files, does not clear a transaction marker and does not revert an
+        unconfirmed trial. Pending recovery is reported as data
+        (``interrupted``, ``recovery``, ``trial`) and is performed by
+        mutating commands via :meth:`recover` or at cold start.
+        """
         current = self.state.read_current()
         previous = self.state.read_previous()
         active = current.get("id") if current else None
         previous_id = previous.get("id") if previous else None
+        trial = bool(current and (current.get("trial") or not current.get("confirmed", True)))
+        confirmed_id = self.state.confirmed_id() if current else None
 
         observer = self._observer_info()
         pin = self._pin_info(active)
 
-        # Worker / rules observation for the active generation.
+        # Worker / rules observation for the active generation (read-only).
         active_meta = self._active_meta(active)
         worker_fn = self._run("worker")
         if worker_fn is not None:
@@ -346,8 +351,6 @@ class Observer:
 
         health_last = self.health_checker.last() if self.health_checker is not None else None
         if health_last is None:
-            # Without a recorded probe the service-state binding alone does
-            # not prove the worker/rules healthy: report unknown, not failed.
             if self._run("service_active") is not None:
                 health, reason = "unknown", "not_checked"
             else:
@@ -355,13 +358,14 @@ class Observer:
         else:
             health, reason = self._probe_status({"worker": worker, "rules": rules}, health_last)
 
+        tx_info = self.state.tx.describe()
         result = {
             "api": API_VERSION,
             "adapter": self._adapter_name(),
             "observer": observer,
             "zapret": {
                 "active": active,
-                "confirmed": active,
+                "confirmed": confirmed_id,
                 "previous": previous_id,
                 "worker": worker,
                 "rules": rules,
@@ -370,14 +374,26 @@ class Observer:
             "reason": reason,
             "pin": pin,
             "state_root": self.paths.root,
+            "trial": {
+                "active": active if trial else None,
+                "pending": trial,
+                "confirmed": not trial,
+                "confirmed_at": current.get("confirmed_at") if current and trial else None,
+                "previous_confirmed": confirmed_id if trial else None,
+            },
         }
-        if active is None and health == "unknown" and reason == "no_data":
-            reason = "not_initialized"
-            result["reason"] = reason
-        if recovered.get("recovered"):
-            result["recovered"] = recovered
-        if self.state.tx.exists():
+        if tx_info.get("present"):
             result["interrupted"] = True
+            result["transaction"] = tx_info
+        if active is None and health == "unknown" and reason == "no_data":
+            result["reason"] = "not_initialized"
+        if trial or tx_info.get("present"):
+            result["recovery_needed"] = True
+            try:
+                result["recovery"] = self.state.recover(dry_run=True)
+            except RecoveryFailed as exc:
+                result["recovery"] = {"recovered": False, "action": "recovery_failed",
+                                      "error": exc.message, "reason": exc.reason}
         return result
 
     def _adapter_name(self):
@@ -411,9 +427,9 @@ class Observer:
     def _pin_info(self, active):
         if not active:
             return {"pinned": False, "generation": None}
+        pin = None
         try:
-            gen = self.state.generations.get(active)
-            pin = gen.read_pinned()
+            pin = self.state.generations.read_pin(active)
         except Exception:
             pin = None
         return {"pinned": bool(pin), "generation": active if pin else None,
@@ -429,6 +445,7 @@ class Observer:
             return self._update_check()
         with self.state.lock():
             self.policy.allow("allow_update")
+            self._recover_locked()
             return self._update_apply(lists_only=lists_only)
 
     def _update_check(self):
@@ -464,6 +481,8 @@ class Observer:
                     "candidate": existing, "reason": "unchanged"}
         candidate = self._add_from_adapter(discovered)
         if self.policy.data.get("auto_activate"):
+            if self._latest_report(candidate["id"]) is None:
+                self.test_candidate(candidate["id"])
             return self._activate_locked(candidate["id"], defer_restart=False)
         return {"api": API_VERSION, "action": "staged", "active": current,
                 "candidate": candidate, "reason": "candidate_staged"}
@@ -487,6 +506,21 @@ class Observer:
             raise InsufficientData("no active generation to extend with lists-only update",
                                    reason="no_active_generation")
         manifest = current_gen.manifest()
+        # The lists-only snapshot must be a complete, self-contained copy of
+        # the base generation: engine, launcher adapter, strategy and
+        # parameters are carried over unchanged, only the lists are re-merged.
+        missing = current_gen.missing_parts()
+        if missing:
+            raise CandidateRejected(
+                "base generation %s is incomplete, refusing a partial lists-only snapshot: %s"
+                % (current, ", ".join(missing)),
+                reason="incomplete_generation",
+            )
+        if current_gen.verify():
+            raise CandidateRejected(
+                "base generation %s failed verification" % current,
+                reason="integrity_error",
+            )
         desired = self._selector()
         source = "lists-only"
         merged = self._merge_user_lists(desired, source=source, dry_run=False)
@@ -494,13 +528,18 @@ class Observer:
             return {"api": API_VERSION, "action": "none", "active": current, "reason": "lists_unchanged"}
         old_id = current
         new_id = self._build_lists_generation(manifest, merged, old_id, lists_only=True)
-        self.state.tx.write(kind="switch", new=new_id, old=old_id, previous=old_id,
-                            expected_active=old_id, reason="lists_only", started_at=utcnow())
-        self.state.tx.clear()
-        self.state._write_pointers(new_id, old_id, confirmed=True)
-        self.state._record_history("lists-only", old_id, new_id, "lists merged")
-        self.state.journal.append("update.lists_only", new=new_id, old=old_id)
-        return {"api": API_VERSION, "action": "switched", "active": new_id, "previous": old_id,
+        # New lists become active as a *trial*: the confirmed slot stays with
+        # the base generation until confirm_ready()/confirm() promotes it.
+        self.state.switch_current(new_id, expected_active=old_id, reason="lists_only",
+                                  previous_id=old_id, confirmed=False, trial=True,
+                                  previous_confirmed=old_id)
+        previous = old_id
+        if self._service_active() is True or self._run("service_start") is not None:
+            self._service_stop()
+            self._service_start()
+        self.state.journal.append("update.lists_only", new=new_id, old=old_id, trial=True)
+        return {"api": API_VERSION, "action": "switched", "active": new_id, "previous": previous,
+                "confirmed": False, "trial": True, "generation": new_id,
                 "reason": "lists_merged", "changed": merged}
 
     def _build_lists_generation(self, manifest, merged, old_id, *, lists_only=True):
@@ -508,16 +547,38 @@ class Observer:
         target = self.state.generations.path_of(new_id)
         if os.path.exists(target):
             return new_id
+        old_gen = self.state.generations.get(old_id)
+        missing = old_gen.missing_parts()
+        if missing:
+            raise CandidateRejected(
+                "base generation %s is incomplete: %s" % (old_id, ", ".join(missing)),
+                reason="incomplete_generation",
+            )
         staging_dir = os.path.join(self.paths.staging, "gen-" + new_id + "-" + os.urandom(4).hex())
         os.makedirs(staging_dir, exist_ok=False)
         try:
-            old_gen = self.state.generations.get(old_id)
-            lists_dir = os.path.join(staging_dir, "lists")
-            os.makedirs(lists_dir)
-            for name in sorted(os.listdir(os.path.join(old_gen.path, "lists"))):
-                src = os.path.join(old_gen.path, "lists", name)
-                if os.path.isfile(src):
-                    shutil.copyfile(src, os.path.join(lists_dir, name))
+            # Copy the whole snapshot (bin/, adapter/, strategies/, config/,
+            # lists/, meta/) so the lists-only generation cannot lose parts.
+            for dirpath, dirnames, filenames in os.walk(old_gen.path):
+                dirnames.sort()
+                filenames.sort()
+                rel_dir = os.path.relpath(dirpath, old_gen.path)
+                if rel_dir == ".":
+                    rel_dir = ""
+                target_dir = os.path.join(staging_dir, rel_dir) if rel_dir else staging_dir
+                os.makedirs(target_dir, exist_ok=True)
+                for name in filenames:
+                    if rel_dir == "" and name == "manifest.json":
+                        continue
+                    if rel_dir == "lists" and name == "effective.txt":
+                        continue
+                    src = os.path.join(dirpath, name)
+                    dst = os.path.join(target_dir, name)
+                    if os.path.islink(src):
+                        os.symlink(os.readlink(src), dst)
+                    else:
+                        shutil.copyfile(src, dst)
+                        os.chmod(dst, os.stat(src).st_mode & 0o777)
             atomic_write_text(os.path.join(staging_dir, "lists", "effective.txt"), merged["after"])
             extra = dict(manifest)
             extra.pop("files", None)
@@ -529,11 +590,21 @@ class Observer:
             extra["parent"] = old_id
             extra["lists_only"] = lists_only
             extra["desired_lists"] = manifest.get("desired_lists") or DEFAULT_LISTS["base"]
+            # Runtime state is never copied into a new snapshot; it belongs to
+            # the live instance, not to the immutable content.
             extra["runtime"] = {}
             self.state.generations.publish(new_id, staging_dir, extra)
         except BaseException:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
+        new_gen = self.state.generations.get(new_id)
+        missing_new = new_gen.missing_parts()
+        if missing_new:
+            self.state.generations.remove(new_id)
+            raise CandidateRejected(
+                "lists-only snapshot %s is incomplete: %s" % (new_id, ", ".join(missing_new)),
+                reason="incomplete_generation",
+            )
         return new_id
 
     # ------------------------------------------------------------------
@@ -547,6 +618,7 @@ class Observer:
             raise InvalidRequest("candidate add requires --version", reason="invalid_version")
         self.policy.require_source(source)
         with self.state.lock():
+            self._recover_locked()
             adapter_obj = adapter or self._adapter_for(source)
             ref = self._candidate_ref(adapter_obj, source, version)
             return self._add_from_adapter(ref, adapter_obj=adapter_obj)
@@ -830,13 +902,48 @@ class Observer:
     # ------------------------------------------------------------------
     # activation
     # ------------------------------------------------------------------
-    def activate(self, gen_id, *, expected_active=None, defer_restart=False):
+    def activate(self, gen_id, *, expected_active=None, defer_restart=False,
+                 confirm=None, ready_wait=5.0):
+        """Activate a tested generation as an unconfirmed *trial*.
+
+        The new generation is written to ``current`` with ``confirmed=false``;
+        the last confirmed generation stays reserved. It is promoted only
+        when the worker and rules are actually ready (:meth:`confirm_ready`)
+        or an operator calls :meth:`confirm`. A delivery adapter is never
+        called here: package selection/restore (Portage SLOT, pacman, Nix
+        profile) belongs to the Observer delivery cycle, not to a zapret
+        generation switch.
+        """
         self._ensure()
         with self.state.lock():
+            self._recover_locked()
             return self._activate_locked(gen_id, expected_active=expected_active,
-                                         defer_restart=defer_restart)
+                                         defer_restart=defer_restart, confirm=confirm,
+                                         ready_wait=ready_wait)
 
-    def _activate_locked(self, gen_id, *, expected_active=None, defer_restart=False):
+    def _recover_locked(self):
+        """Recover an interrupted switch without reverting a live trial.
+
+        A live trial (no transaction marker) is owned by confirm_ready() or
+        abort_trial(); only a leftover marker means the process crashed mid
+        switch. Cold start uses :meth:`recover` with ``revert_trial=True``.
+        """
+        try:
+            report = self.state.recover(revert_trial=False)
+        except RecoveryFailed:
+            raise
+        if report.get("recovered"):
+            self.state.journal.append("recovery.on_mutation", **report)
+        return report
+
+    def recover(self, *, revert_trial=True):
+        """Run pending crash recovery now (mutating, explicit/cold start)."""
+        self._ensure()
+        with self.state.lock():
+            return self.state.recover(revert_trial=revert_trial)
+
+    def _activate_locked(self, gen_id, *, expected_active=None, defer_restart=False,
+                         confirm=None, ready_wait=5.0):
         self.policy.allow("allow_activate")
         gen = self.state.generations.get(gen_id)
         current = self.state.active_id()
@@ -851,6 +958,12 @@ class Observer:
         if problems:
             raise CandidateRejected("candidate failed hash validation: %s" % "; ".join(problems[:5]),
                                     reason="integrity_error")
+        missing = gen.missing_parts()
+        if missing:
+            raise CandidateRejected(
+                "candidate %s is incomplete: %s" % (gen_id, ", ".join(missing)),
+                reason="incomplete_generation",
+            )
         quarantined = self.quarantine_info(gen_id)
         if quarantined is not None:
             raise CandidateRejected("candidate %s is quarantined: %s" % (gen_id, quarantined.get("reason")),
@@ -862,53 +975,189 @@ class Observer:
                 raise CandidateRejected("candidate %s has no test protocol" % gen_id, reason="not_tested")
             if not report.get("ok"):
                 raise CandidateRejected("candidate %s failed its tests" % gen_id, reason="test_failed")
-            if expected_active is None and current is not None and gen_id == current:
-                pass
-            # Re-run the cheap content checks on every activation (configuration
-            # or network may have changed since the report was recorded).
-        manifest = gen.manifest()
-        if current == gen_id:
+        if current == gen_id and self.state.is_confirmed(gen_id):
             return {"api": API_VERSION, "action": "none", "active": gen_id, "reason": "already_active",
-                    "generation": gen_id}
+                    "generation": gen_id, "confirmed": True, "trial": False}
 
-        adapter_name = manifest.get("adapter") or self._adapter_name()
-        adapter = self.adapters.get(adapter_name) or self.adapter
-        ref = self._ref_for(gen, adapter_name)
-        launch = None
-        if adapter is not None and hasattr(adapter, "select"):
-            # The generation pointer is the authority for zapret versions.
-            # The adapter slot tracks Observer candidates and may use a
-            # different id space, so only guard against a concurrent change
-            # of the generation pointer, never against adapter id mismatch.
-            adapter_active = getattr(adapter, "active", None)
-            launch = adapter.select(ref, adapter_active)
-        old_meta = self._active_meta(current) if current else {}
+        # If the currently active generation is still an unconfirmed trial,
+        # activating another one supersedes it: the confirmed baseline stays
+        # reserved and no rollback is needed for a trial that never ran as
+        # confirmed. The old trial stays in generations/ for inspection.
+        if current is not None and not self.state.is_confirmed(current):
+            self.state.journal.append("trial.superseded", trial=current, by=gen_id)
+            current = self.state.confirmed_id()
+            self.state.switch_current(gen_id, expected_active=None, reason="activate",
+                                      previous_id=current, confirmed=False, trial=True,
+                                      previous_confirmed=current)
+            self.state.journal.append("generation.trial", generation=gen_id,
+                                      previous=current, superseded=True)
+            if defer_restart or self.binding.get("defer_service") or confirm is False:
+                return {"api": API_VERSION, "action": "switched", "active": gen_id,
+                        "previous": current, "generation": gen_id, "confirmed": False,
+                        "trial": True, "reason": "trial", "needs_confirm": True,
+                        "superseded": True}
+            return self._confirm_ready_locked(gen_id, previous=current, wait=ready_wait,
+                                              require_trial=False)
+
+        adapter_name = gen.manifest().get("adapter") or self._adapter_name()
         old_service_was_active = self._service_active() if current else False
-        if current and not defer_restart and not self.binding.get("defer_service"):
+        defer = bool(defer_restart or self.binding.get("defer_service"))
+        if current and not defer:
             if old_service_was_active is not False:
                 self._service_stop()
         try:
+            # A trial generation is never confirmed on switch: the confirmed
+            # slot stays with the previous generation until readiness.
             self.state.switch_current(gen_id, expected_active=current, reason="activate",
-                                      previous_id=current)
+                                      previous_id=current, confirmed=False, trial=True,
+                                      previous_confirmed=current)
         except BaseException:
-            if adapter is not None and hasattr(adapter, "release"):
-                try:
-                    adapter.release(ref)
-                except Exception:
-                    pass
             if old_service_was_active:
                 self._service_start()
             raise
         started = False
-        if not self.binding.get("defer_service") and self._service_active() is not True:
+        if not defer and self._service_active() is not True:
             if self._service_start() or self.binding.get("service_start") is not None:
                 started = True
-        # Record the new worker process and service state for the next start.
-        if started and not defer_restart and self._run("service_start") is not None:
-            pass
-        self.state.journal.append("generation.activated", generation=gen_id, previous=current)
-        return {"api": API_VERSION, "action": "switched", "active": gen_id, "previous": current,
-                "generation": gen_id, "reason": "activated"}
+        self.state.journal.append("generation.trial", generation=gen_id, previous=current,
+                                  started=bool(started))
+        result = {
+            "api": API_VERSION,
+            "action": "switched",
+            "active": gen_id,
+            "previous": current,
+            "generation": gen_id,
+            "confirmed": False,
+            "trial": True,
+            "reason": "trial",
+        }
+        if defer:
+            result["needs_confirm"] = True
+            return result
+        if confirm is False:
+            result["needs_confirm"] = True
+            return result
+        # Default: wait for readiness and promote only if it really works.
+        return self._confirm_ready_locked(gen_id, previous=current, wait=ready_wait,
+                                          require_trial=False)
+
+    def _ready_check(self, gen_id):
+        """Return (ready: bool, detail: dict) for the just-started instance."""
+        detail = {}
+        worker_fn = self._run("worker")
+        worker = worker_fn(gen_id) if worker_fn is not None else None
+        rules_fn = self._run("rules")
+        rules = rules_fn(gen_id) if rules_fn is not None else None
+        if worker is None:
+            if self._run("service_active") is not None:
+                worker = "running" if self._service_active() else "failed"
+            else:
+                worker = "running"
+        if rules is None:
+            rules = "ok" if worker == "running" else "unknown"
+        detail["worker"] = worker
+        detail["rules"] = rules
+        ready = worker == "running" and rules in ("ok", "unknown")
+        if worker != "running":
+            detail["reason"] = "worker_not_running"
+        elif rules not in ("ok", "unknown"):
+            detail["reason"] = "rules_not_ok"
+        return ready, detail
+
+    def confirm_ready(self, gen_id=None, *, timeout=5.0, poll=0.1):
+        """Wait for the active trial to become ready and promote it.
+
+        Polls the worker/rules bindings until ready or timeout. On timeout or
+        failure the trial is aborted and the last confirmed generation is
+        restored (CandidateRejected, exit 6).
+        """
+        self._ensure()
+        with self.state.lock():
+            current = self.state.active_id()
+            if gen_id is None:
+                gen_id = self.state.pending_id() or current
+            if gen_id is None:
+                raise InvalidRequest("no active generation to confirm", reason="no_active")
+            if current != gen_id:
+                raise CandidateRejected(
+                    "generation %s is not active (active=%s)" % (gen_id, current),
+                    reason="not_active",
+                )
+            if self.state.is_confirmed(gen_id):
+                return {"api": API_VERSION, "action": "none", "active": gen_id,
+                        "confirmed": True, "trial": False, "generation": gen_id,
+                        "reason": "already_confirmed"}
+            return self._confirm_ready_locked(gen_id, previous=self.state.confirmed_id(),
+                                              wait=timeout, require_trial=True, poll=poll)
+
+    def _confirm_ready_locked(self, gen_id, *, previous=None, wait=5.0, require_trial=False,
+                              poll=0.1):
+        deadline = time.monotonic() + max(0.0, float(wait or 0.0))
+        ready, detail = self._ready_check(gen_id)
+        while not ready and time.monotonic() < deadline:
+            time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
+            ready, detail = self._ready_check(gen_id)
+        if ready:
+            self.state.record_confirmation(gen_id, reason="ready")
+            self.state.journal.append("generation.confirmed_ready", generation=gen_id)
+            return {"api": API_VERSION, "action": "switched", "active": gen_id,
+                    "previous": previous, "generation": gen_id, "confirmed": True,
+                    "trial": False, "ready": detail, "reason": "ready"}
+        # Not ready: return to the last confirmed generation and keep the
+        # failed candidate out of active use until it is tested again.
+        self._quarantine(gen_id, "not_ready", [detail.get("reason") or "not_ready"])
+        self.state.journal.append("generation.not_ready", generation=gen_id, detail=detail)
+        restored = None
+        try:
+            restored = self.state.abort_trial(reason="not_ready")
+        except (InvalidRequest, RecoveryFailed) as exc:
+            self.state.journal.append("generation.abort_failed", generation=gen_id,
+                                      error=str(exc))
+            raise CandidateRejected(
+                "generation %s is not ready (%s) and rollback failed: %s"
+                % (gen_id, detail.get("reason"), exc),
+                reason="not_ready",
+            )
+        # Bring the confirmed instance back: restart the service when it runs.
+        if self._run("service_start") is not None or self.binding.get("service_active") is not None:
+            try:
+                self._service_stop()
+                self._service_start()
+            except Exception:
+                pass
+        self.state.journal.append("generation.rollback_failed", generation=gen_id,
+                                  restored=restored)
+        raise CandidateRejected(
+            "generation %s is not ready: %s; restored %s" % (gen_id, detail.get("reason"), restored),
+            reason="not_ready",
+        )
+
+    def abort_trial(self, gen_id=None, *, reason="startup_failed"):
+        """Give up an unconfirmed trial and return to the last confirmed generation."""
+        self._ensure()
+        with self.state.lock():
+            current = self.state.active_id()
+            pending = self.state.pending_id()
+            if pending is None:
+                raise InvalidRequest("there is no active trial generation", reason="no_trial")
+            if gen_id is not None and current != gen_id:
+                raise CandidateRejected(
+                    "generation %s is not the active trial (active=%s)" % (gen_id, current),
+                    reason="not_active",
+                )
+            trial_id = current
+            restored = self.state.abort_trial(reason=reason)
+            if self._run("service_start") is not None or self.binding.get("service_active") is not None:
+                try:
+                    self._service_stop()
+                    self._service_start()
+                except Exception:
+                    pass
+            self.state.journal.append("trial.aborted_by_engine", trial=trial_id,
+                                      restored=restored, reason=reason)
+            return {"api": API_VERSION, "action": "rolled_back", "active": restored,
+                    "previous": trial_id, "generation": restored, "trial": trial_id,
+                    "confirmed": True, "reason": reason}
 
     def _latest_report(self, gen_id):
         try:
@@ -918,46 +1167,62 @@ class Observer:
         except (FileNotFoundError, json.JSONDecodeError):
             return None
 
-    def _ref_for(self, gen, adapter_name):
-        manifest = gen.manifest()
-        source = manifest.get("source") or "unknown"
-        version = manifest.get("version") or gen.id
-        return CandidateRef(
-            id=manifest.get("references", {}).get("candidate") or gen.id,
-            source=source,
-            version=version,
-            digest=manifest.get("digest") or "",
-            path=gen.path,
-            slot=adapter_name,
-        )
-
     # ------------------------------------------------------------------
     # confirmation / rollback / pin
     # ------------------------------------------------------------------
-    def confirm(self, gen_id, *, reason="confirmed"):
+    def confirm(self, gen_id=None, *, reason="confirmed"):
+        """Explicitly promote the active trial generation to confirmed."""
         self._ensure()
-        self.state.record_confirmation(gen_id, reason=reason)
-        return {"api": API_VERSION, "confirmed": gen_id, "reason": reason}
+        with self.state.lock():
+            current = self.state.active_id()
+            if gen_id is None:
+                gen_id = current
+            if current != gen_id:
+                raise InvalidRequest("generation %s is not active" % (gen_id,), reason="not_active")
+            self.state.record_confirmation(gen_id, reason=reason)
+            self.state.journal.append("generation.confirmed_by_operator", generation=gen_id,
+                                      reason=reason)
+            return {"api": API_VERSION, "confirmed": gen_id, "action": "confirmed",
+                    "active": gen_id, "trial": False, "reason": reason}
 
     def rollback(self, *, reason="rollback"):
+        """Return to the last confirmed generation (trial or confirmed active).
+
+        Only the zapret generation pointer and the zapret service are touched.
+        Observer launcher state and the OS are never modified.
+        """
         self._ensure()
         with self.state.lock():
             self.policy.allow("allow_rollback")
-            previous = self.state.previous_id()
             current = self.state.active_id()
-            if not previous:
+            current_data = self.state.read_current()
+            is_trial = bool(current_data and (current_data.get("trial") or not current_data.get("confirmed", True)))
+            previous = self.state.previous_id()
+            target = None
+            if is_trial:
+                target = current_data.get("previous_confirmed") or previous
+            else:
+                target = previous
+            if not target:
                 raise RecoveryFailed("no previous generation is reserved", reason="no_previous")
-            # Verify before stopping anything: a damaged reserve cannot be restored.
-            gen = self.state.generations.get(previous)
+            gen = self.state.generations.get(target)
             problems = gen.verify()
             if problems:
                 raise RecoveryFailed("previous generation failed verification: %s" % "; ".join(problems[:3]),
                                      reason="previous_corrupt")
+            missing = gen.missing_parts()
+            if missing:
+                raise RecoveryFailed("previous generation %s is incomplete: %s" % (target, ", ".join(missing)),
+                                     reason="previous_incomplete")
             old_was_active = self._service_active()
             if old_was_active:
                 self._service_stop()
             try:
-                self.state.rollback(reason=reason)
+                if is_trial:
+                    restored = self.state.abort_trial(reason=reason)
+                else:
+                    self.state.rollback(reason=reason)
+                    restored = target
             except BaseException:
                 if old_was_active:
                     self._service_start()
@@ -965,40 +1230,38 @@ class Observer:
             started = False
             if self._service_start() or (self._service_active() is not True and self._run("service_start") is not None):
                 started = True
-            result = {"api": API_VERSION, "action": "rolled_back", "active": previous,
-                      "previous": current, "generation": previous, "reason": reason,
-                      "restarted": bool(started)}
-            self.state.journal.append("rollback.done", new=previous, old=current, reason=reason)
+            result = {"api": API_VERSION, "action": "rolled_back", "active": restored,
+                      "previous": current, "generation": restored, "reason": reason,
+                      "confirmed": True, "trial": False, "restarted": bool(started)}
+            self.state.journal.append("rollback.done", new=restored, old=current, reason=reason)
             return result
 
     def pin(self, gen_id):
+        """Pin a generation against automatic replacement.
+
+        Pin state is stored in ``state/pins/<id>.json``, never inside the
+        immutable generation: ``generations/<id>`` stays byte-identical and
+        keeps verifying after a pin/unpin.
+        """
         self._ensure()
         self.policy.allow("allow_pin")
         gen = self.state.generations.get(gen_id)
-        target = self.state.generations.path_of(gen_id)
-        meta_dir = os.path.join(target, "meta")
-        # The generation is read-only after publication; the pin marker is a
-        # small exception under meta/ that is explicitly allowed to change.
-        if os.stat(target).st_mode & 0o200 == 0:
-            os.chmod(target, os.stat(target).st_mode | 0o200)
-            os.chmod(meta_dir, os.stat(meta_dir).st_mode | 0o200)
-        atomic_write_text(os.path.join(meta_dir, "pin.json"), pretty({
-            "generation": gen_id,
-            "ts": utcnow(),
-            "reason": "operator_pin",
-        }))
+        self.state.generations.write_pin(gen_id, reason="operator_pin")
         self.state.journal.append("generation.pinned", generation=gen_id)
-        return {"api": API_VERSION, "pinned": True, "generation": gen_id}
+        return {"api": API_VERSION, "pinned": True, "generation": gen_id,
+                "pin_file": self.state.generations.pin_file(gen_id)}
 
-    def unpin(self):
+    def unpin(self, gen_id=None):
         self._ensure()
         self.policy.allow("allow_pin")
         removed = []
-        for gen in self.state.generations.list():
-            pin_path = os.path.join(gen.path, "meta", "pin.json")
-            if os.path.exists(pin_path):
-                os.unlink(pin_path)
-                removed.append(gen.id)
+        if gen_id is not None:
+            if self.state.generations.remove_pin(gen_id):
+                removed.append(gen_id)
+        else:
+            for item in self.state.generations.list_pins():
+                if self.state.generations.remove_pin(item["generation"]):
+                    removed.append(item["generation"])
         self.state.journal.append("generation.unpinned", generations=removed)
         return {"api": API_VERSION, "pinned": False, "removed": removed}
 
@@ -1211,7 +1474,9 @@ class Observer:
             for record in self.state.journal.read():
                 event = record.get("event")
                 if event in ("transaction.commit", "rollback.done", "generation.activated",
-                             "update.lists_only", "lists.merged"):
+                             "generation.trial", "generation.confirmed", "generation.not_ready",
+                             "update.lists_only", "lists.merged", "trial.aborted",
+                             "trial.reverted"):
                     events.append({"ts": record.get("ts"), "action": event,
                                    "new": record.get("new") or record.get("generation"),
                                    "old": record.get("old"), "reason": record.get("reason"),

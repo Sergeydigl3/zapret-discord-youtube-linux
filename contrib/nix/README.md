@@ -26,14 +26,23 @@ by the Observer, never by this adapter; see [TASK.md](../../TASK.md) §3 and §4
 ## Install
 
 ```bash
-# Flake (any Nix host):
+# From the repository (git layout; the flake lives in contrib/nix and needs
+# observer/ at the repository root):
+cd contrib/nix
 nix build .#zapret-observer
 nix profile install .#zapret-observer
+# or unambiguously:
+nix build 'git+file:///path/to/zapret-discord-youtube-linux?dir=contrib/nix#zapret-observer'
 
-# NixOS / Home-Manager:
+# NixOS / Home-Manager (flake input pointing at the repository):
+# inputs.zapret-observer.url = "github:zavorateam/zapret-discord-youtube-linux?dir=contrib/nix";
 services.zapret-observer.enable = true;
-# or: inputs.zapret-observer.url = "..."; imports = [ inputs.zapret-observer.nixosModules.zapret-observer ];
 ```
+
+The flake requires the repository checkout (git layout) because it packages
+`observer/` from the repository root (`../..` from `contrib/nix`). A bare
+`path:.../contrib/nix` copy does not contain `observer/`; the flake refuses it
+with a clear evaluation error instead of packaging the wrong parent tree.
 
 The module creates only the adapter-owned state directory
 `/var/lib/zapret-observer/nix/` (dedicated profile, GC roots, staging, locks,
@@ -51,10 +60,12 @@ the system profile:
 
 ```
 /var/lib/zapret-observer/nix/
-  profile                       -> profile-<n>-link   (current generation)
+  profile                       -> profile-<n>-link   (current generation, relative)
   profile-1-link                -> /nix/store/<hash>-observer-<ver>
   profile-2-link                -> ...
-  profile-<n>-link.meta         id/hash/version/store_path/generation
+  generations/profile-<n>.meta  id/hash/version/store_path/generation
+                                (OUTSIDE the profile dir: nix-env scans profile-*
+                                 there and would choke on a .meta entry)
   candidates/<id>.meta          published candidate metadata
   claims/<id>.claim             retained candidate
   staging/<id>                  stable symlink -> store path
@@ -63,23 +74,44 @@ the system profile:
   locks/, notifications/
 ```
 
-`select` switches only this dedicated profile (`nix profile install --profile
-<profile> --no-connect <store_path>`, creating `profile-<n>-link`), then records
-the candidate metadata on the new generation. `restore` does a local symlink
-swap in the same dedicated profile directory (`profile -> profile-<n>-link`),
-like `nix-env --rollback`. The system profile
+`select` switches only this dedicated profile with the classic nix-env profile
+operation, which creates one generation per candidate:
+`nix-env --profile <profile> --set <store_path>` -> `profile -> profile-<n>-link`
+(and Nix registers that generation link as a real GC root). The adapter
+verifies that a new generation appeared and that it resolves to the requested
+store path; otherwise it fails (exit `7`) and does not pretend the switch
+happened. `nix profile install` is deliberately **not** used: it refuses
+`--no-connect` in Nix 2.24 and does not create a new generation when the
+package name is unchanged. `restore` uses `nix-env --profile <profile>
+--switch-generation N` (falling back to the equivalent relative-symlink swap) in
+the same dedicated profile directory. The system profile
 (`/nix/var/nix/profiles/system`, `/nix/var/nix/profiles/default`) is refused
 by the adapter with exit code `4`; the observer profile must never live in the
 Nix store either.
 
-## GC roots
+## GC roots (real, registered roots -- a symlink alone is NOT a root)
 
-- `retain` / `prepare` create `gc-roots/candidate-<id>` pointing at the
-  candidate store path, and call `nix store add-root --indirect --realise` when
-  nix is available (the symlink alone is kept otherwise).
-- `select` with a new candidate first creates `gc-roots/reserve-<id>` for the
-  **previous active** store path (the reserve for rollback), then roots the new
-  candidate.
+A plain symlink is not a GC root: `nix-store --gc` ignores it and deletes the
+target. A root exists only after Nix registered it, which this adapter does
+with:
+
+```
+nix-store --add-root <link> --indirect --realise <store_path>
+nix-store --query --roots <store_path>      # verification
+```
+
+(Nix records the indirect root under `$NIX_STATE_DIR/gcroots/auto` -> <link>;
+there is no `nix store add-root` subcommand in Nix 2.24 -- the old
+`nix-store --add-root` CLI is the real command.)
+
+- `retain` / `prepare` register `gc-roots/candidate-<id>` -> candidate store
+  path via `nix-store --add-root --indirect --realise` and verify registration
+  with `nix-store --query --roots`. If the root cannot be registered the
+  operation fails (missing `nix-store`: exit `4`, failed registration: exit
+  `7`); it never falls back to "symlink exists".
+- `select` with a new candidate first registers `gc-roots/reserve-<id>` for
+  the **previous active** store path (the reserve for rollback), then roots the
+  new candidate; the new `profile-<n>-link` generation is itself a GC root.
 - `restore` roots the restored generation as reserve as well.
 - `release` refuses the active candidate (exit `4`) and removes the candidate
   root, claim and staging entry of an inactive one.
@@ -102,8 +134,8 @@ A **ref** is a `KEY=VALUE` file (see `ref.example`): `id`, `source=nix`,
 | `discover` | Lists published candidates (`candidates/*.meta`) whose store path exists; returns a `CandidateRef` (`None` / exit `5` when empty). |
 | `retain(ref)` | Re-verifies the store path prefix, identity hash and candidate metadata, creates the candidate GC root and a claim under `claims/`. |
 | `prepare(ref) -> LaunchRef` | Re-verifies, creates the stable `staging/<id>` symlink to the store path (no copy; content stays in the store), roots it. Idempotent for the same `id` + `store_path`. |
-| `select(ref, expectedActive)` | Compare-and-swap on the dedicated profile's current generation: rejects with exit `6` if the active candidate id differs from `expectedActive`; returns `unchanged` if already active; otherwise roots the previous active as reserve and installs a new dedicated-profile generation. |
-| `restore(previous)` | With a candidate id (`--previous O1`), a generation number (`--generation N`), a ref, or no argument, repoints the dedicated profile symlink to an existing generation after checking its target exists; exit `7` if it is missing/broken. |
+| `select(ref, expectedActive)` | Compare-and-swap on the dedicated profile's current generation: rejects with exit `6` if the active candidate id differs from `expectedActive`; returns `unchanged` if already active; otherwise roots the previous active as reserve and creates a new dedicated-profile generation with `nix-env --profile <profile> --set <store_path>` (verified: a new generation appeared and resolves to the store path, else exit `7`). |
+| `restore(previous)` | With a candidate id (`--previous O1`), a generation number (`--generation N`), a ref, or no argument, switches the dedicated profile to an existing generation with `nix-env --switch-generation N` (or the equivalent relative-symlink swap) after checking its target exists; exit `7` if it is missing/broken. |
 | `release(ref)` | Refuses to release the active candidate (exit `4`); otherwise removes claim, staging entry and candidate GC root. |
 
 The adapter only manages its own metadata under `/var/lib/zapret-observer/nix`
@@ -147,29 +179,42 @@ package delivery never activates anything.
 | `ZAPRET_OBSERVER_NIX_GC_ROOTS` | `<state>/gc-roots` | Candidate + reserve GC roots. |
 | `ZAPRET_OBSERVER_NIX_STORE_ROOT` | `/nix/store` | Store prefix (sandbox/tests only). |
 | `ZAPRET_OBSERVER_NIX_BIN` | `nix` | Nix binary; the module/wrapper sets it. |
+| `ZAPRET_OBSERVER_NIX_ENV_BIN` | sibling `nix-env` next to `_BIN`, else `nix-env` | Classic nix-env (`--set`, `--switch-generation`). |
+| `ZAPRET_OBSERVER_NIX_STORE_BIN` | sibling `nix-store` next to `_BIN`, else `nix-store` | Classic nix-store (`--add-root --indirect --realise`, `--query --roots`). |
 | `ZAPRET_OBSERVER_NIX_LOCK_TIMEOUT` | `10` | Seconds to wait for the op lock (busy -> exit `3`). |
 | `ZAPRET_OBSERVER_JSON=1` | unset | Set by `--json`; single JSON object on stdout. |
 
 ## Testing
 
 `tests/test-adapter.sh` runs the full contract in a sandboxed `$HOME` root (no
-root, no real Nix store, no systemd, no network), with a fake `nix` binary that
-emulates `nix profile install` generation links: discover, retain, idempotent
-prepare, select compare-and-swap, reserve + candidate GC roots, restore by id /
-by generation / no argument, release refusal, tamper and bad-ref rejection,
-missing store path (exit `5`), the system-profile guard (exit `4`), and the
-check that the adapter never creates `/var/lib/zapret/{current,previous,state,
-generations}`.
+root, no real Nix store, no systemd, no network), with fake `nix-env` /
+`nix-store` binaries that emulate the real profile generation links and the
+`gcroots/auto` root registry: discover, retain, idempotent prepare, select
+compare-and-swap, reserve + candidate GC roots registered through
+`--add-root` (and a plain symlink proven NOT to be a root), failure when
+`nix-store` is missing, restore by id / by generation / no argument, release
+refusal, tamper and bad-ref rejection, missing store path (exit `5`), the
+system-profile guard (exit `4`), and the check that the adapter never creates
+`/var/lib/zapret/{current,previous,state,generations}`.
 
 ```bash
 bash contrib/nix/tests/test-adapter.sh
 ```
 
+Verified against a real Nix 2.24.10 store/CLI in an isolated sandbox (no
+`/nix/store`, no daemon): `nix-env --profile ... --set` creates generation
+links, `--switch-generation` switches them, `nix-store --add-root --indirect
+--realise` registers roots that survive `nix-store --gc`, while a plain
+symlink does not. Not verified: a full `nix build` (the sandbox Nix cannot
+create `/nix/store` or run the stdenv builder) and a NixOS host install.
+
 ## Design assumptions / open points
 
-- A real `nix` binary is required for `select` (new generation) and for
-  `nix store add-root`; the sandbox test uses a fake and the store root
-  override. NixOS hosts using the flake provide both through the package.
+- `nix-env` and `nix-store` (classic CLIs from the `nix` package) are required
+  for `select` (new generation) and GC roots; `nix-env` is resolved next to
+  `ZAPRET_OBSERVER_NIX_BIN` or via `ZAPRET_OBSERVER_NIX_ENV_BIN`, `nix-store`
+  via `ZAPRET_OBSERVER_NIX_STORE_BIN`. The module's package puts `pkgs.nix`
+  on `PATH`. The sandbox test uses fakes and the store root override.
 - `hash` is sha256 of the store-path string (a stable closure identity); the
   manifest/hash verification of the archive itself belongs to the observer's
   candidate validation step, not to this delivery adapter.

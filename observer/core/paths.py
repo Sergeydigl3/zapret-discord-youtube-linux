@@ -167,9 +167,9 @@ class Paths:
             self.run_root,
         ):
             os.makedirs(directory, exist_ok=True)
-        os.makedirs(self.observer_state, exist_ok=True)
-        os.makedirs(self.notifications, exist_ok=True)
-        os.makedirs(self.observer_slots, exist_ok=True)
+        # Launcher-owned directories (observer_state/notifications/slots) are
+        # created by ObserverLauncher._ensure(); the engine must never create
+        # or touch the Observer delivery state root.
 
     def to_dict(self):
         return {

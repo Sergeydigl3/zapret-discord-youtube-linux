@@ -15,6 +15,11 @@ class Transaction:
     Written before ``current`` changes and removed once the switch is
     confirmed (or rolled back). On a cold start an existing marker means the
     process died in the middle of a switch, so the store replays the journal.
+
+    For a trial activation the marker records ``confirmed: false`` and
+    ``kind: "switch"``; recovery never promotes a trial generation, it
+    reverts to the last confirmed one. ``kind: "abort_trial"`` covers a
+    failed trial that is being reverted.
     """
 
     def __init__(self, path):
@@ -38,8 +43,39 @@ class Transaction:
     def write(self, **fields):
         record = {"ts": utcnow()}
         record.update(fields)
+        record.setdefault("confirmed", not bool(record.get("trial", False)))
         atomic_write_text(self.path, pretty(record))
         return record
+
+    def is_trial(self):
+        """True when the pending transaction targets an unconfirmed generation."""
+        try:
+            marker = self.read()
+        except RecoveryFailed:
+            return False
+        if not marker:
+            return False
+        if marker.get("kind") == "abort_trial":
+            return False
+        return bool(marker.get("trial")) or marker.get("confirmed") is False
+
+    def describe(self):
+        """Non-mutating snapshot of the pending marker for ``status``."""
+        try:
+            marker = self.read()
+        except RecoveryFailed as exc:
+            return {"present": True, "corrupt": True, "detail": exc.message}
+        if marker is None:
+            return {"present": False, "corrupt": False}
+        return {
+            "present": True,
+            "corrupt": False,
+            "kind": marker.get("kind"),
+            "new": marker.get("new"),
+            "old": marker.get("old"),
+            "trial": bool(marker.get("trial")),
+            "reason": marker.get("reason"),
+        }
 
     def clear(self):
         try:

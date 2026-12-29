@@ -30,6 +30,18 @@ GENERATION_LAYOUT = (
     "meta",
 )
 
+# A snapshot is only useful when these parts are present; a lists-only copy
+# that copied only ``lists/`` would silently lose engine, adapter, strategy
+# and parameters.  ``adapter/`` may legitimately be empty when the source has
+# no adapter files, so only the directory is required.
+REQUIRED_DIRS = ("bin", "adapter", "strategies", "config", "lists", "meta")
+REQUIRED_FILES = (
+    "strategies/strategy.bat",
+    "config/params.json",
+    "lists/effective.txt",
+    "lists/base.txt",
+)
+
 
 def normalize_gen_id(value):
     if not isinstance(value, str) or not ALLOWED_GEN_ID.match(value):
@@ -143,13 +155,36 @@ class Generation:
                     return False
         return True
 
-    def read_pinned(self):
-        path = os.path.join(self.path, "meta", "pin.json")
+    def missing_parts(self):
+        """Return a list of required layout parts absent from the snapshot.
+
+        The generation must be self-contained: engine binaries, launcher
+        adapter, strategy, parameters and effective lists all live inside it.
+        """
+        missing = []
+        for name in REQUIRED_DIRS:
+            if not os.path.isdir(os.path.join(self.path, name)):
+                missing.append(name + "/")
+        for rel in REQUIRED_FILES:
+            if not os.path.isfile(os.path.join(self.path, rel)):
+                missing.append(rel)
+        return missing
+
+    def is_complete(self):
+        return not self.missing_parts()
+
+    def read_meta_json(self, name):
+        path = os.path.join(self.path, "meta", name)
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
+                data = json.load(fh)
+            return data if isinstance(data, dict) else None
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
             return None
+
+    def read_pinned(self):
+        """Pin state lives outside the snapshot (``state/pins``)."""
+        return self.read_meta_json("pin.json")  # legacy location, no longer written
 
     def to_dict(self):
         try:
@@ -354,3 +389,53 @@ class GenerationStore:
     def verify(self, gen_id):
         gen = self.get(gen_id)
         return gen.verify()
+
+    def check_complete(self, gen_id):
+        gen = self.get(gen_id)
+        return gen.missing_parts()
+
+    # -- pin state lives outside the immutable snapshot ------------------
+    def pin_file(self, gen_id):
+        return os.path.join(self.paths.state, "pins", normalize_gen_id(gen_id) + ".json")
+
+    def read_pin(self, gen_id):
+        try:
+            with open(self.pin_file(gen_id), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else None
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return None
+
+    def list_pins(self):
+        directory = os.path.join(self.paths.state, "pins")
+        result = []
+        try:
+            names = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            return result
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            gen_id = name[:-5]
+            if ALLOWED_GEN_ID.match(gen_id):
+                data = self.read_pin(gen_id)
+                if data is not None:
+                    result.append({"generation": gen_id, "ts": data.get("ts"),
+                                   "reason": data.get("reason")})
+        return result
+
+    def write_pin(self, gen_id, reason="operator_pin"):
+        gen_id = normalize_gen_id(gen_id)
+        directory = os.path.join(self.paths.state, "pins")
+        os.makedirs(directory, exist_ok=True)
+        record = {"generation": gen_id, "ts": utcnow(), "reason": reason}
+        atomic_write_text(self.pin_file(gen_id), pretty(record))
+        return record
+
+    def remove_pin(self, gen_id):
+        gen_id = normalize_gen_id(gen_id)
+        try:
+            os.unlink(self.pin_file(gen_id))
+            return True
+        except FileNotFoundError:
+            return False

@@ -4,10 +4,11 @@
 #
 # Runs the observer test suite with the system CPython (stdlib only, no pytest,
 # no root, no network, no systemd):
-#   1. observer/tests/test_core*.py       (core unit tests, if present)
-#   2. observer/tests/test_integration*.py (this harness)
-#   3. CLI smoke test on an isolated state root
-#   4. contrib adapter tests, when present (sandboxed by each script)
+#   1. every observer/tests/test_*.py discovered automatically (no allowlist:
+#      core, launcher, migration, integration, generation recovery, ...);
+#      a file that exists on disk but is not collected/run fails the step.
+#   2) CLI smoke test on an isolated state root (both entrypoints, busy lock).
+#   3) contrib adapter tests when present (each script sandboxes itself).
 #
 # Usage:
 #   ci/observer.sh                 run everything
@@ -71,33 +72,83 @@ run_unittest() {
     "$PYTHON" -W error::ResourceWarning -m unittest $VERBOSE "$@" 2>&1
 }
 
-# --- 1. core unit tests (owned by core; optional if not landed yet) ----------
-CORE_TESTS=()
-for f in observer/tests/test_core*.py; do
-    if [[ -f "$f" ]]; then
+# --- 1. observer test suite: discover every test_*.py, no allowlist ---------
+OBSERVER_TESTS=()
+while IFS= read -r f; do
+    [[ -n "$f" ]] && OBSERVER_TESTS+=("$f")
+done < <(find observer/tests -maxdepth 1 -type f -name 'test_*.py' 2>/dev/null | sort)
+if (( ${#OBSERVER_TESTS[@]} == 0 )); then
+    echo "==> observer tests: none found under observer/tests" >&2
+    FAILED=1
+else
+    MODULES=()
+    for f in "${OBSERVER_TESTS[@]}"; do
         mod="${f%.py}"
         mod="${mod//\//.}"
-        CORE_TESTS+=("$mod")
+        MODULES+=("$mod")
+    done
+    echo "==> observer tests: ${#OBSERVER_TESTS[@]} files: ${OBSERVER_TESTS[*]}"
+    if (( UNIT_ONLY == 1 )); then
+        echo "==> integration tests skipped (--unit-only)"
+    else
+        # 1a. Run each file explicitly so nothing is silently skipped.
+        run_step "observer tests (${#MODULES[@]} modules)" run_unittest "observer" "${MODULES[@]}"
+        # 1b. Completeness: unittest discovery must find the same modules that
+        # exist on disk; a name mismatch (e.g. a file not imported by unittest)
+        # must fail the run instead of being silently dropped.
+        completeness() {
+            "$PYTHON" - "$TMP_CI" "${OBSERVER_TESTS[@]}" <<'PY'
+import importlib, os, sys, unittest
+loader = unittest.TestLoader()
+suite = loader.discover("observer/tests", pattern="test_*.py", top_level_dir=".")
+found = set()
+def walk(s):
+    for t in s:
+        if isinstance(t, unittest.TestSuite):
+            walk(t)
+        else:
+            found.add(type(t).__module__)
+walk(suite)
+expected = set()
+for path in sys.argv[2:]:
+    expected.add(path[:-3].replace(os.sep, "."))
+missing = sorted(expected - found)
+if missing:
+    print("ERROR: test files present but not collected by unittest discovery:", missing)
+    sys.exit(1)
+if loader.errors:
+    print("ERROR: unittest loader errors:", loader.errors)
+    sys.exit(1)
+print("discovery completeness ok:", len(found), "modules")
+PY
+        }
+        run_step "test discovery completeness" completeness
     fi
-done
-if (( ${#CORE_TESTS[@]} > 0 )); then
-    run_step "core unit tests (${CORE_TESTS[*]})" run_unittest "core" "${CORE_TESTS[@]}"
-else
-    echo "==> core unit tests: none found (observer/tests/test_core*.py)"
 fi
 
-# --- 2. integration harness --------------------------------------------------
-INTEGRATION_MODULES=(
-    observer.tests.test_integration_lifecycle
-    observer.tests.test_integration_lists_health_adapter
-    observer.tests.test_integration_cli
-    observer.tests.test_integration_engine_flow
-)
-if (( UNIT_ONLY == 1 )); then
-    echo "==> integration tests skipped (--unit-only)"
-else
-    run_step "integration tests" run_unittest "integration" "${INTEGRATION_MODULES[@]}"
-fi
+# --- 2. type/syntax hygiene: every test file must compile --------------------
+hygiene() {
+    if (( UNIT_ONLY == 1 )); then
+        echo "skipped"
+        return 0
+    fi
+    "$PYTHON" - <<'PY'
+import glob, sys
+files = sorted(glob.glob("observer/tests/test_*.py")) + sorted(glob.glob("observer/tests/_*.py"))
+bad = []
+for f in files:
+    try:
+        with open(f, "r", encoding="utf-8") as fh:
+            compile(fh.read(), f, "exec")
+    except (SyntaxError, OSError, UnicodeDecodeError) as exc:
+        bad.append("%s: %s" % (f, exc))
+if bad:
+    print("\n".join(bad))
+    sys.exit(1)
+print("compiled", len(files), "test files")
+PY
+}
+run_step "test file compile" hygiene
 
 # --- 3. CLI smoke: documented contract on an isolated root -------------------
 cli_smoke() {

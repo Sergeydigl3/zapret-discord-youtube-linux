@@ -12,7 +12,9 @@
 { pkgs, version ? "1.0.0", observerSrc }:
 
 let
-  adapterDir = ./zapret-observer-adapter;
+  # The adapter lives next to the flake root (contrib/nix/zapret-observer-adapter),
+  # i.e. one level above this nix/ directory.
+  adapterDir = ../zapret-observer-adapter;
 in pkgs.stdenv.mkDerivation {
   pname = "zapret-observer";
   inherit version;
@@ -56,7 +58,9 @@ in pkgs.stdenv.mkDerivation {
       $out/share/zapret-observer/nix/adapter/adapter.py \
       $out/share/zapret-observer/nix/adapter/*.sh
 
-    cat > $out/bin/zapret-observer-nix-adapter <<'EOF'
+    # NOTE: unquoted heredoc so $out is expanded at build time; the runtime
+    # wrapper must not depend on $out being set in the caller's environment.
+    cat > $out/bin/zapret-observer-nix-adapter <<EOF
     #!/usr/bin/env bash
     # Stable entry point for the Observer v1 Nix delivery adapter.
     set -euo pipefail

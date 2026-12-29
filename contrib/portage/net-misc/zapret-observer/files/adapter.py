@@ -12,10 +12,14 @@ Contract (TASK.md section 4, observer.core.adapter.DeliveryAdapter):
 
 Portage model
 -------------
-Portage installs each Observer release into its own SLOT directory:
+Portage installs each Observer release -- including patch releases -- into its
+own SLOT directory (SLOT is the full package version, e.g. 1.0.0 vs 1.0.1):
 
-    /usr/libexec/zapret-observer/portage/<version>/   (this slot's code)
-    /usr/share/zapret-observer/portage/<version>/meta.json
+    /usr/libexec/zapret-observer/portage/<version>/              this slot's dir
+    /usr/libexec/zapret-observer/portage/<version>/observer      entry (CLI)
+    /usr/libexec/zapret-observer/portage/<version>/lib/observer/ importable package
+    /usr/libexec/zapret-observer/portage/<version>/adapter/      adapter.py
+    /usr/share/zapret-observer/portage/<version>/meta.json       candidate metadata
 
 The package manager never switches the active pointer.  A release becomes
 active only when the launcher self-tests it and atomically replaces:
@@ -393,13 +397,25 @@ class Adapter:
 
     # -- discovery -------------------------------------------------------
     @staticmethod
+    def _slot_package_dir(slot: Path) -> Path:
+        """Where the importable ``observer`` package lives inside a slot.
+
+        The ebuild installs it at ``<slot>/lib/observer/`` so that the slot's
+        entry puts ``<slot>/lib`` first on sys.path and ``observer.core`` /
+        ``observer.cli`` always resolve to THIS slot's copy.
+        """
+        return slot / "lib" / "observer"
+
+    @staticmethod
     def _slot_complete(slot: Path) -> bool:
         """A usable slot has the whole code tree, not just a marker file."""
+        pkg = Adapter._slot_package_dir(slot)
         return (
             slot.is_dir()
             and not slot.is_symlink()
-            and (slot / "core" / "adapter.py").is_file()
-            and (slot / "core" / "engine.py").is_file()
+            and (pkg / "core" / "adapter.py").is_file()
+            and (pkg / "core" / "engine.py").is_file()
+            and (pkg / "cli" / "main.py").is_file()
             and (slot / "observer").is_file()
         )
 
@@ -439,6 +455,20 @@ class Adapter:
                     h.update(b"\n")
         return h.hexdigest()
 
+    def _slot_name(self, version: str) -> str:
+        """SLOT name recorded by the package for this version."""
+        meta = self._meta_for(version)
+        name = meta.get("slot", "")
+        if name:
+            return str(name)
+        slot_file = self._slot_dir(version) / "SLOT"
+        if slot_file.is_file():
+            try:
+                return slot_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+        return version
+
     def _slot_ref(self, version: str) -> Ref:
         meta = self._meta_for(version)
         digest = meta.get("digest") or self._slot_digest(version)
@@ -451,7 +481,7 @@ class Adapter:
             hash=digest,
             proto=str(API_VERSION),
             path=str(self._slot_dir(version)),
-            slot=meta.get("slot", ""),
+            slot=self._slot_name(version),
             entrypoint=str(self._slot_dir(version) / "observer"),
         )
 
@@ -540,7 +570,7 @@ class Adapter:
             hash=digest,
             proto=str(API_VERSION),
             path=str(slot),
-            slot=meta.get("slot", ""),
+            slot=self._slot_name(version),
             entrypoint=str(slot / "observer"),
         )
 

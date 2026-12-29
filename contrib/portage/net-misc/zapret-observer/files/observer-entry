@@ -5,18 +5,63 @@
 # It resolves the observer package in THIS slot only (never follows
 # /var/lib/zapret-observer/observer-current itself) and runs the Observer CLI.
 # The launcher decides which slot is active; this script just executes one.
+#
+# The package tree for this slot lives in <slot>/lib/observer/ so that
+# ``import observer`` resolves to the slot's own copy and cannot pick up
+# another slot or a system-wide installation.
+import json
 import os
 import sys
 
 _SLOT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SLOT_DIR not in sys.path:
-    sys.path.insert(0, _SLOT_DIR)
+_LIB_DIR = os.path.join(_SLOT_DIR, "lib")
 
-try:
-    from cli.main import main
-except ImportError as exc:  # pragma: no cover - broken install
-    sys.stderr.write("zapret-observer: cannot import observer CLI from %s: %s\n" % (_SLOT_DIR, exc))
-    sys.exit(7)
+# Drop the script directory (it contains observer.py-like names) and put the
+# slot's own lib first so this slot's package wins over anything else.
+_SLOT_DIR_SEEN = os.path.abspath(_SLOT_DIR)
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _SLOT_DIR_SEEN]
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+
+def _slot_version():
+    """Version of this slot, for the launcher self-test (``--version``)."""
+    for name in ("meta.json", os.path.join("meta", "manifest.json")):
+        candidate = os.path.join(_SLOT_DIR, name)
+        try:
+            with open(candidate, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            for key in ("version", "slot"):
+                value = data.get(key)
+                if isinstance(value, str) and value:
+                    return value
+    try:
+        with open(os.path.join(_SLOT_DIR, "SLOT"), "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return os.path.basename(_SLOT_DIR.rstrip("/"))
+
+
+def _is_version_request(argv):
+    return argv in (["--version"], ["-V"], ["version"])
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if _is_version_request(argv):
+        sys.stdout.write("zapret-observer %s\n" % _slot_version())
+        return 0
+    try:
+        from observer.cli.main import main as cli_main
+    except ImportError as exc:  # pragma: no cover - broken install
+        sys.stderr.write("zapret-observer: cannot import observer CLI from %s: %s\n"
+                         % (_LIB_DIR, exc))
+        return 7
+    return cli_main(argv)
+
 
 if __name__ == "__main__":
     sys.exit(main())

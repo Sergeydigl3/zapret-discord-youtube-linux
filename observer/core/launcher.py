@@ -150,12 +150,19 @@ class ObserverLauncher:
     def self_select(self, candidate):
         self._ensure()
         slot = self._choose_candidate(candidate)
+        old_path = self._active_path()
+        old_id = os.path.basename(old_path) if old_path else None
+        state = _read_json(self.paths.observer_self_file, {})
+        if old_id == slot["id"]:
+            # Repeated notification for the already active slot is a no-op:
+            # no self-test restart, no pointer move, no state rewrite.
+            return {"api": API_VERSION, "action": "none", "active": slot["id"],
+                    "previous": state.get("previous"), "path": slot["path"],
+                    "version": slot["version"], "reason": "already_active"}
         ok, reason = self._self_test(slot)
         if not ok:
             raise CandidateRejected("Observer candidate failed self-test: %s" % reason,
                                     reason="observer_self_test_failed")
-        old_path = self._active_path()
-        old_id = os.path.basename(old_path) if old_path else None
         temp = os.path.join(self.state_root, ".observer-current.tmp-%s" % os.urandom(4).hex())
         try:
             os.symlink(os.path.relpath(slot["path"], self.state_root), temp)

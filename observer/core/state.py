@@ -1,8 +1,8 @@
 """State directory, current/previous pointers and crash recovery.
 
 Owns:
-  state/current.json     - last confirmed (active) generation pointer
-  state/previous.json    - reserved rollback generation pointer
+  state/current.json     - active generation pointer: confirmed or trial
+  state/previous.json    - reserved rollback generation pointer (last confirmed)
   state/history.json     - switch reasons for ``observer history``
   state/journal.jsonl    - append-only transaction log
   state/history.jsonl    - alias-free; history reads the journal events
@@ -61,6 +61,8 @@ class StateStore:
             data = {"id": os.path.basename(target.rstrip("/")), "confirmed": True}
         if not isinstance(data, dict):
             return None
+        data.setdefault("confirmed", True)
+        data.setdefault("trial", not bool(data.get("confirmed")))
         return data
 
     def read_previous(self):
@@ -93,13 +95,22 @@ class StateStore:
         os.replace(temp, link_path)
         fsync_dir(directory)
 
-    def _write_pointers(self, current_id, previous_id, *, confirmed=True):
+    def _write_pointers(self, current_id, previous_id, *, confirmed=True,
+                        trial=False, reason=None, previous_confirmed=None):
         if current_id is not None:
             self._set_link(self.paths.current, current_id)
-            atomic_write_text(
-                self.current_file,
-                pretty({"id": current_id, "confirmed": confirmed, "updated_at": utcnow()}),
-            )
+            record = {
+                "id": current_id,
+                "confirmed": bool(confirmed),
+                "trial": bool(trial or not confirmed),
+                "updated_at": utcnow(),
+            }
+            if reason:
+                record["reason"] = reason
+            if not confirmed:
+                record["confirmed_at"] = None
+                record["previous_confirmed"] = previous_confirmed
+            atomic_write_text(self.current_file, pretty(record))
         if previous_id is not None:
             self._set_link(self.paths.previous, previous_id)
             atomic_write_text(
@@ -126,16 +137,19 @@ class StateStore:
         return gen
 
     def switch_current(self, new_id, *, expected_active=None, reason="activate",
-                       previous_id=None, mode="switch"):
+                       previous_id=None, mode="switch", confirmed=True, trial=None,
+                       previous_confirmed=None):
         """Atomically point ``current`` at *new_id*.
 
-        *expected_active* is checked while holding the lock: if the active
-        generation changed after the caller validated *new_id*, the switch is
-        refused. The transaction marker is written before the symlink and
-        removed after the pointers are durable; a crash in between is
-        replayed by :meth:`recover`.
+        With ``confirmed=False`` the new generation becomes the active
+        *trial*: it is recorded in ``state/current.json`` as
+        ``{"confirmed": false, "trial": true}`` and is NOT promoted to the
+        confirmed slot until :meth:`record_confirmation`. The previous
+        confirmed generation stays reserved in ``previous``.
         """
         new_id = normalize_gen_id(new_id)
+        if trial is None:
+            trial = not confirmed
         with self._lock:
             current = self.active_id()
             if expected_active is not None and current != expected_active:
@@ -144,7 +158,7 @@ class StateStore:
                     reason="active_changed",
                 )
             gen = self._require_generation(new_id)
-            if current == new_id and mode == "switch":
+            if current == new_id and mode == "switch" and confirmed:
                 return gen
             if previous_id is None:
                 if mode == "rollback":
@@ -158,6 +172,7 @@ class StateStore:
                 previous=previous_id,
                 expected_active=expected_active,
                 reason=reason,
+                confirmed=bool(confirmed) and not trial,
                 started_at=utcnow(),
             )
             self.journal.append(
@@ -167,15 +182,18 @@ class StateStore:
                 old=current,
                 expected_active=expected_active,
                 reason=reason,
+                trial=bool(trial),
             )
             try:
-                self._write_pointers(new_id, previous_id, confirmed=True)
+                self._write_pointers(new_id, previous_id, confirmed=not trial,
+                                     trial=trial, reason=reason,
+                                     previous_confirmed=previous_confirmed or previous_id)
             except BaseException:
                 self._restore_after_failed_switch(current)
                 raise
             self.tx.clear()
             self.journal.append("transaction.commit", kind="switch", new=new_id, old=current,
-                                previous=previous_id, reason=reason)
+                                previous=previous_id, reason=reason, trial=bool(trial))
             self._record_history("switch", current, new_id, reason)
             return gen
 
@@ -195,17 +213,37 @@ class StateStore:
             pass
 
     def record_confirmation(self, gen_id, *, reason="confirmed"):
+        """Promote the active trial generation to the confirmed slot.
+
+        Only the generation currently pointed to by ``current`` can be
+        confirmed; a trial that was already rolled back cannot be confirmed.
+        """
         gen_id = normalize_gen_id(gen_id)
         with self._lock:
             current = self.active_id()
             if current != gen_id:
                 raise InvalidRequest("generation %s is not active" % gen_id, reason="not_active")
+            gen = self.generations.get(gen_id)
+            problems = gen.verify()
+            if problems:
+                raise InvalidRequest(
+                    "active generation %s failed verification" % gen_id,
+                    reason="integrity_error",
+                )
             atomic_write_text(
                 self.current_file,
-                pretty({"id": gen_id, "confirmed": True, "updated_at": utcnow(), "reason": reason}),
+                pretty({
+                    "id": gen_id,
+                    "confirmed": True,
+                    "trial": False,
+                    "updated_at": utcnow(),
+                    "confirmed_at": utcnow(),
+                    "reason": reason,
+                }),
             )
             self.journal.append("generation.confirmed", generation=gen_id, reason=reason)
             self._record_history("confirm", gen_id, gen_id, reason)
+        return gen
 
     def rollback(self, *, reason="rollback"):
         """Switch ``current`` back to the reserved previous generation.
@@ -245,63 +283,231 @@ class StateStore:
             self._record_history("rollback", current, previous, reason)
             return gen
 
-    def recover(self):
-        """Replay an interrupted transaction after a crash or power loss.
+    # -- trial helpers ---------------------------------------------------
+    def is_confirmed(self, gen_id=None):
+        """True when the active generation is in the confirmed slot."""
+        current = self.read_current()
+        if not current:
+            return False
+        if gen_id is not None and current.get("id") != gen_id:
+            return False
+        return bool(current.get("confirmed", True)) and not bool(current.get("trial", False))
 
-        If the marker exists, the generation pointers are re-derived from the
-        last committed state recorded in the journal. Returns a dict describing
-        what happened so ``status`` and ``health`` can report it.
+    def pending_id(self):
+        """Id of the active *trial* (unconfirmed) generation, or None."""
+        current = self.read_current()
+        if not current:
+            return None
+        if current.get("trial") or not current.get("confirmed", True):
+            return current.get("id")
+        return None
+
+    def confirmed_id(self):
+        """Id of the last confirmed generation (current if confirmed, else previous)."""
+        current = self.read_current()
+        if current and current.get("confirmed", True) and not current.get("trial"):
+            return current.get("id")
+        previous = self.read_previous()
+        if previous:
+            return previous.get("id")
+        if current:
+            return current.get("previous_confirmed") or current.get("previous")
+        return None
+
+    def confirm_current(self, reason="confirmed"):
+        gen_id = self.active_id()
+        if not gen_id:
+            raise RecoveryFailed("no active generation to confirm", reason="no_active")
+        self.record_confirmation(gen_id, reason=reason)
+        return gen_id
+
+    def abort_trial(self, reason="trial_failed"):
+        """Return the pointer to the last confirmed generation without promoting the trial."""
+        with self._lock:
+            current = self.read_current()
+            if not current or not (current.get("trial") or not current.get("confirmed", True)):
+                raise InvalidRequest("there is no active trial generation", reason="no_trial")
+            trial_id = current.get("id")
+            target = current.get("previous_confirmed") or current.get("previous")
+            if not target:
+                previous = self.read_previous()
+                target = previous.get("id") if previous else None
+            if not target:
+                self._remove_pointers(remove_current=True)
+                self.journal.append("trial.aborted", trial=trial_id, restored=None, reason=reason)
+                self._record_history("abort_trial", trial_id, None, reason)
+                return None
+            gen = self.generations.get(target)
+            problems = gen.verify()
+            if problems:
+                raise RecoveryFailed(
+                    "cannot abort trial: confirmed generation %s is damaged: %s"
+                    % (target, "; ".join(problems[:3])),
+                    reason="previous_corrupt",
+                )
+            self.tx.write(kind="abort_trial", new=target, old=trial_id, previous=trial_id,
+                          reason=reason, started_at=utcnow())
+            self.journal.append("transaction.begin", kind="abort_trial", new=target, old=trial_id,
+                                reason=reason)
+            self._write_pointers(target, trial_id, confirmed=True, reason=reason)
+            self.tx.clear()
+            self.journal.append("transaction.commit", kind="abort_trial", new=target, old=trial_id,
+                                reason=reason)
+            self.journal.append("trial.aborted", trial=trial_id, restored=target, reason=reason)
+            self._record_history("abort_trial", trial_id, target, reason)
+            return target
+
+    def recover(self, *, dry_run=False, revert_trial=True):
+        """Replay an interrupted transaction or revert an unconfirmed trial.
+
+        ``revert_trial=False`` leaves a live trial alone (no transaction
+        marker): mutating engine operations call recovery that way so a
+        trial being confirmed or aborted is not reverted under their feet.
+        Cold start / explicit recovery keeps the default ``True``.
+
+        With ``dry_run=True`` nothing is written: the method only reports
+        what would happen. This is what ``status`` uses so a read never
+        mutates the state store.
+
+        Semantics:
+          * a leftover transaction marker means the process died inside a
+            switch/rollback; the switch is completed only when the link
+            already moved and the new generation is intact, otherwise the last
+            confirmed generation is restored;
+          * an active *trial* generation (``confirmed=false``) that is not
+            confirmed before a crash is always reverted to the previous
+            confirmed generation.
         """
-        report = {"recovered": False, "action": None, "generation": None}
+        report = {"recovered": False, "action": None, "generation": None, "dry_run": bool(dry_run)}
         try:
             marker = self.tx.read()
         except RecoveryFailed as exc:
             report.update({"recovered": True, "action": "corrupt_marker", "detail": exc.message})
             return report
         if marker is None:
+            current = self.read_current()
+            if not revert_trial:
+                return report
+            if current and (current.get("trial") or not current.get("confirmed", True)):
+                trial_id = current.get("id")
+                target = current.get("previous_confirmed") or current.get("previous") or self._previous_id_safe()
+                if target and self._is_usable(target):
+                    report.update({"recovered": True, "action": "reverted_trial",
+                                   "generation": target, "trial": trial_id, "previous": trial_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(target, trial_id, confirmed=True, reason="trial_reverted")
+                    self.journal.append("trial.reverted", trial=trial_id, restored=target)
+                    self._record_history("revert_trial", trial_id, target, "unconfirmed_trial")
+                    return report
+                if not target:
+                    report.update({"recovered": True, "action": "dropped_trial",
+                                   "generation": None, "trial": trial_id})
+                    if dry_run:
+                        return report
+                    self._remove_pointers(remove_current=True)
+                    self.journal.append("trial.dropped", trial=trial_id, reason="no_confirmed_previous")
+                    return report
+                raise RecoveryFailed(
+                    "trial %s cannot be reverted: previous confirmed %s is not usable" % (trial_id, target),
+                    reason="recovery_failed",
+                )
             return report
         kind = marker.get("kind")
         new_id = marker.get("new")
         old_id = marker.get("old")
         try:
-            if kind == "rollback":
+            current = self.active_id()
+            new_ok = bool(new_id) and self.generations.exists(new_id) and not self.generations.get(new_id).verify()
+            old_ok = bool(old_id) and self.generations.exists(old_id) and not self.generations.get(old_id).verify()
+            trial_marker = marker.get("trial") or (
+                current == new_id and not self.is_confirmed(new_id)
+            )
+            if kind == "abort_trial":
+                if old_ok:
+                    report.update({"recovered": True, "action": "completed_abort_trial",
+                                   "generation": old_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(old_id, new_id, confirmed=True, reason="trial_failed")
+                elif new_ok and self.is_confirmed(new_id):
+                    report.update({"recovered": True, "action": "restored_old", "generation": new_id})
+                else:
+                    raise RecoveryFailed("cannot recover interrupted trial abort", reason="recovery_failed")
+            elif kind == "rollback":
                 # An interrupted rollback: if the link already moved, finish
                 # the rollback; otherwise abort and stay on the old generation.
-                current = self.active_id()
-                old_ok = old_id and self.generations.exists(old_id) and not self.generations.get(old_id).verify()
-                if current == new_id and new_id:
-                    self._write_pointers(new_id, old_id, confirmed=True)
-                    report.update({"recovered": True, "action": "completed_rollback", "generation": new_id})
+                if current == new_id and new_id and new_ok:
+                    report.update({"recovered": True, "action": "completed_rollback",
+                                   "generation": new_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(new_id, old_id, confirmed=True, reason=marker.get("reason"))
                 elif old_ok:
-                    self._write_pointers(old_id, new_id, confirmed=True)
-                    report.update({"recovered": True, "action": "aborted_rollback", "generation": old_id})
+                    report.update({"recovered": True, "action": "aborted_rollback",
+                                   "generation": old_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(old_id, new_id, confirmed=True, reason=marker.get("reason"))
                 else:
                     raise RecoveryFailed("cannot recover interrupted rollback", reason="recovery_failed")
             else:
-                # An interrupted switch: if current already points at the new
-                # generation it is complete once its content is intact.
-                # Otherwise the switch had not happened; stay on old.
-                current = self.active_id()
-                new_ok = new_id and self.generations.exists(new_id) and not self.generations.get(new_id).verify()
-                old_ok = old_id and self.generations.exists(old_id) and not self.generations.get(old_id).verify()
-                if current == new_id and new_ok:
-                    self._write_pointers(new_id, old_id, confirmed=True)
-                    report.update({"recovered": True, "action": "completed_switch", "generation": new_id})
+                # An interrupted switch: a trial (unconfirmed) generation is
+                # never promoted on recovery; the last confirmed one returns.
+                if trial_marker and old_ok:
+                    report.update({"recovered": True, "action": "reverted_trial",
+                                   "generation": old_id, "trial": new_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(old_id, None, confirmed=True, reason="trial_reverted")
+                elif current == new_id and new_ok and self.is_confirmed(new_id):
+                    report.update({"recovered": True, "action": "completed_switch",
+                                   "generation": new_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(new_id, old_id, confirmed=True, reason=marker.get("reason"))
                 elif old_ok:
-                    self._write_pointers(old_id, None, confirmed=True)
-                    report.update({"recovered": True, "action": "restored_old", "generation": old_id})
+                    report.update({"recovered": True, "action": "restored_old",
+                                   "generation": old_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(old_id, None, confirmed=True, reason=marker.get("reason"))
                 elif new_ok:
-                    self._write_pointers(new_id, old_id, confirmed=True)
-                    report.update({"recovered": True, "action": "completed_switch", "generation": new_id})
+                    report.update({"recovered": True, "action": "completed_switch",
+                                   "generation": new_id})
+                    if dry_run:
+                        return report
+                    self._write_pointers(new_id, old_id, confirmed=True, reason=marker.get("reason"))
                 else:
-                    raise RecoveryFailed("cannot recover interrupted transaction", reason="recovery_failed")
+                    raise RecoveryFailed("cannot recover interrupted transaction",
+                                         reason="recovery_failed")
+            if dry_run:
+                return report
             self.tx.clear()
             self.journal.append("transaction.recovered", **report)
-            self._record_history("recover", old_id, report.get("generation"), report.get("action") or "")
+            self._record_history("recover", old_id, report.get("generation"),
+                                 report.get("action") or "")
         except RecoveryFailed:
-            self.journal.append("transaction.recovery_failed", marker=kind, new=new_id, old=old_id)
+            if not dry_run:
+                self.journal.append("transaction.recovery_failed", marker=kind,
+                                    new=new_id, old=old_id)
             raise
         return report
+
+    def _previous_id_safe(self):
+        try:
+            previous = self.read_previous()
+            return previous.get("id") if previous else None
+        except Exception:
+            return None
+
+    def _is_usable(self, gen_id):
+        try:
+            if not self.generations.exists(gen_id):
+                return False
+            return not self.generations.get(gen_id).verify()
+        except Exception:
+            return False
 
     # -- history ---------------------------------------------------------
     @property
@@ -333,8 +539,14 @@ class StateStore:
     def snapshot(self):
         current = self.read_current()
         previous = self.read_previous()
+        confirmed = None
+        if current and current.get("confirmed", True) and not current.get("trial"):
+            confirmed = current.get("id")
+        elif previous:
+            confirmed = previous.get("id")
         return {
             "current": current.get("id") if current else None,
-            "confirmed": current.get("id") if current and current.get("confirmed", True) else None,
+            "confirmed": confirmed,
+            "trial": current.get("id") if current and (current.get("trial") or not current.get("confirmed", True)) else None,
             "previous": previous.get("id") if previous else None,
         }

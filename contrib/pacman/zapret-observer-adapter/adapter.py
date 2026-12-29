@@ -506,20 +506,27 @@ class _CliAdapter:
         return rows
 
     def _link_ok(self, link: Path, base: Path) -> bool:
+        """A payload symlink must resolve to a regular file inside *base*."""
         if not link.is_symlink():
             return False
         try:
             target = os.readlink(link)
         except OSError:
             return False
-        if target.startswith("/") or ".." in target or "/" in target:
+        if target.startswith("/") or ".." in target:
             return False
         try:
             resolved = link.resolve(strict=True)
+            base_resolved = base.resolve()
         except OSError:
             return False
-        base_resolved = base.resolve()
-        return resolved.parent == base_resolved and resolved.is_file()
+        if not resolved.is_file():
+            return False
+        try:
+            resolved.relative_to(base_resolved)
+        except ValueError:
+            return False
+        return True
 
     def _verify_tree(self, base: Path, manifest: Path) -> None:
         rows = self._parse_manifest(manifest)
@@ -532,7 +539,9 @@ class _CliAdapter:
                 if not self._link_ok(src, files_dir):
                     raise AdapterError(EXIT_POLICY, f"invalid symlink: {rel!r}")
             elif src.is_file():
-                if src.resolve().parent != files_dir.resolve():
+                try:
+                    src.resolve().relative_to(files_dir.resolve())
+                except (OSError, ValueError):
                     raise AdapterError(EXIT_POLICY, f"path escapes payload: {rel!r}")
             else:
                 raise AdapterError(EXIT_POLICY, f"manifest entry missing in payload: {rel!r}")
@@ -644,6 +653,7 @@ class _CliAdapter:
                 and not target.is_symlink()
                 and current_meta.get("payload_hash") == ref.hash
                 and (target / "manifest").is_file()
+                and (target / "meta.json").is_file()
             ):
                 self._emit_launch_ref(ref, target)
                 return EXIT_OK
@@ -654,6 +664,7 @@ class _CliAdapter:
                 if (cdir / "manifest.sha256").is_file():
                     shutil.copy2(cdir / "manifest.sha256", tmp / "manifest.sha256")
                 self._verify_tree(tmp, tmp / "manifest")
+                self._materialize_slot(tmp, ref)
                 old = self.p.staging / f"{ref.id}.old"
                 if old.exists():
                     shutil.rmtree(old, ignore_errors=True)
@@ -668,6 +679,7 @@ class _CliAdapter:
                         "payload_hash": ref.hash,
                         "source": ref.source,
                         "version": ref.version,
+                        "manifest_hash": ref.manifest_hash,
                         "proto": str(API_VERSION),
                         "prepared_at": _now(),
                         "state": "staged",
@@ -678,6 +690,43 @@ class _CliAdapter:
                 raise
         self._emit_launch_ref(ref, target)
         return EXIT_OK
+
+    def _materialize_slot(self, staged: Path, ref: Ref) -> None:
+        """Make the staged copy a launcher-visible Observer slot.
+
+        The payload ships the real Observer CLI snapshot and an entrypoint
+        (files/observer + files/observer-pkg/observer/...).  A copy is placed
+        at the slot root so the candidate is a self-contained directory that
+        keeps running after the package (or its candidate dir) is upgraded or
+        removed: the launcher self-test runs <slot>/observer --version, and
+        meta.json carries api/version/entrypoint.
+        """
+        files = staged / "files"
+        entry = files / "observer"
+        if not entry.is_file():
+            raise AdapterError(EXIT_POLICY, "candidate payload has no observer CLI entrypoint")
+        shutil.copy2(entry, staged / "observer")
+        os.chmod(staged / "observer", 0o755)
+        pkg = files / "observer-pkg"
+        if pkg.is_dir():
+            shutil.copytree(pkg, staged / "observer-pkg", symlinks=True)
+        # Do NOT write an absolute entrypoint here: the launcher copies the slot
+        # to its own observer_slots/ directory (observer self candidate) and
+        # its self-test falls back to <slot>/observer when meta.json has none.
+        meta = {
+            "api": API_VERSION,
+            "protocol": API_VERSION,
+            "adapter": ADAPTER_NAME,
+            "id": ref.id,
+            "source": ref.source,
+            "version": ref.version,
+            "digest": ref.hash,
+            "slot": ADAPTER_NAME,
+        }
+        _atomic_write_bytes(
+            staged / "meta.json",
+            json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n",
+        )
 
     def _emit_launch_ref(self, ref: Ref, target: Path) -> None:
         self._emit(
@@ -691,6 +740,8 @@ class _CliAdapter:
                     "hash": ref.hash,
                     "proto": API_VERSION,
                     "staged_dir": str(target),
+                    "path": str(target),
+                    "entrypoint": str(target / "observer"),
                 },
             },
             "\n".join(
@@ -701,6 +752,7 @@ class _CliAdapter:
                     f"hash={ref.hash}",
                     f"proto={API_VERSION}",
                     f"staged_dir={target}",
+                    f"entrypoint={target / 'observer'}",
                 ]
             ),
         )
@@ -935,13 +987,13 @@ class PacmanAdapter:
         parsed = self._ref(ref)
         self._call(self._cli.prepare, parsed)
         target = self.paths.staging / parsed.id
-        return _make_launch_ref(parsed, target)
+        return _make_launch_ref(parsed, target, entrypoint=str(target / "observer"))
 
     def select(self, ref: Any, expected_active: str | None = None) -> Any:
         parsed = self._ref(ref)
         self._call(self._cli.select, parsed, expected_active or "")
         target = self.paths.staging / parsed.id
-        return _make_launch_ref(parsed, target)
+        return _make_launch_ref(parsed, target, entrypoint=str(target / "observer"))
 
     def restore(self, previous: Any) -> None:
         if previous is None:

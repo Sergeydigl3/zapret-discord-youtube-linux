@@ -71,8 +71,10 @@ Platform adapters (sources and commands in [contrib/README.md](../contrib/README
 
 - **Portage:** add `contrib/portage` as an overlay, then
   `emerge --ask net-misc/zapret-observer`. Each release installs into its own
-  `SLOT` path and the ebuild only notifies the launcher; it never selects or
-  restarts anything.
+  full-version `SLOT` path (`/usr/libexec/zapret-observer/portage/<version>/`)
+  and the ebuild only notifies the launcher; it never selects or restarts
+  anything. `<slot>/observer --version` reports the slot's version for the
+  launcher self-test.
 - **pacman:** build `contrib/pacman` with `makepkg -si`. The package installs
   the pkgdir candidate payload, the six-operation adapter and a PostTransaction
   hook that only notifies the launcher.
@@ -84,10 +86,10 @@ Platform adapters (sources and commands in [contrib/README.md](../contrib/README
 
 First start: Observer creates `/var/lib/zapret` and `/var/lib/zapret-observer`
 skeletons, checks the manifest, builds the first generation and runs its test
-protocol. Until a generation is confirmed, the target design reports
-`not_initialized` (the current core reports `no_data` with null `zapret`
-fields); if the trusted source is unreachable and no snapshot exists, no
-firewall rules are installed.
+protocol. With no active generation, `status --json` reports
+`"reason": "not_initialized"` (health `unknown`, null `zapret` fields); if the
+trusted source is unreachable and no snapshot exists, no firewall rules are
+installed.
 
 After the first run, zapret boots from the last confirmed local snapshot even if
 the Observer is not running and the source is unreachable.
@@ -140,18 +142,22 @@ diagnostics go to stderr. `--json` and `--root` work before or after the
 subcommand.
 
 ```bash
-# Status: Observer and zapret are reported separately.
+# Status: Observer and zapret are reported separately.  A live trial is shown
+# in `trial` while the confirmed pointer stays on the previous generation.
 observer status --json
 # {"api":1,"adapter":"pacman","observer":{"active":"O1","candidate":"O2"},
-#  "zapret":{"active":"Z1","confirmed":"Z1","previous":"Z0",
+#  "zapret":{"active":"Z2","confirmed":"Z1","previous":"Z1",
 #            "worker":"running","rules":"ok"},"health":"unknown",
+#  "trial":{"active":"Z2","pending":true,"confirmed":false,
+#            "previous_confirmed":"Z1"},"recovery_needed":true,
+#  "recovery":{"action":"reverted_trial","dry_run":true,"recovered":true},
 #  "reason":"rate_limited"}
 observer status            # human-readable key: value lines
 
 # Source check without touching the active version.
 observer update --check --json
 
-# Same cycle as the timer (stage + test; switch only if policy allows).
+# Same cycle as the timer (stage and test; switch only if policy allows).
 observer update --json
 # Freeze engine/strategies and merge only the lists.
 observer update --lists-only --json
@@ -160,7 +166,10 @@ observer update --lists-only --json
 observer candidate add --source pacman --version 1.0.0 --json
 observer candidate list --json
 observer candidate test <ID> --profile home --json
-observer activate <ID> --expected-active Z1 --json   # 6 if active changed
+observer activate <ID> --expected-active Z1 --json   # starts a trial; 6 if ready fails
+observer confirm [ID] --timeout 5 --json             # wait for readiness, promote
+observer abort-trial [ID] [--reason TEXT] --json     # return to confirmed
+observer recover [--keep-trial] --json               # replay/revert interrupted state
 observer candidate remove <ID> --json                # never active/previous
 
 # Observation and strategy comparison (no traffic switch).
@@ -179,13 +188,48 @@ observer unpin --json
 
 # Operator rollback of zapret only (OS and Observer stay).
 observer rollback --json
+
+# Stable Observer launcher slots (work even when the new Observer is broken).
+observer self status --json
+observer self candidate <SLOT_DIR> --version <VERSION> --json
+observer self select <SLOT> --json
+observer self rollback --json
+
+# Trial migration of a legacy install (read-only plan, then export to a NEW dir).
+observer migration plan /Applications/zapret --json
+observer migration export /Applications/zapret /var/tmp/zapret-migration --json
 ```
 
-The stable launcher provides `observer self status` and `observer self rollback`
-even when the new Observer refuses to start. They are launcher commands, not
-part of the Observer core CLI shown by `observer --help` (see §8). The current
-core CLI accepts only the subcommands listed above; a `self` subcommand is
-rejected as an invalid choice until the launcher dispatch is wired.
+`self`, `migration`, `confirm`, `abort-trial` and `recover` are part of the
+current `observer` CLI (`observer --help`).  `self` owns only the Observer
+slot/pointer under `/var/lib/zapret-observer`; `migration` only reads the
+legacy tree and writes to a new destination (see [migration.md](migration.md)).
+
+### Trial lifecycle (zapret generations)
+
+`activate` switches `current` to the tested generation as an **unconfirmed
+trial** (`confirmed=false`, `trial=true`) and reserves the last confirmed
+generation.  By default it waits up to ~5 s for the worker/rules to become
+ready and only then promotes the trial; with `--expected-active` a changed
+active generation is refused (exit `6`).  If readiness fails, the trial is
+quarantined (`not_ready`) and the confirmed generation is restored and
+restarted (exit `6`).
+
+`observer confirm [ID] --timeout N` polls readiness and promotes the trial; on
+timeout the same rollback + quarantine happens (exit `6`).  `observer
+abort-trial [ID] --reason ...` returns to the confirmed generation without
+waiting.  `observer recover` runs pending recovery: a leftover switch marker or
+an unconfirmed trial reverts to the last confirmed generation (`trial.reverted`,
+`dropped_trial` when no confirmed generation exists); `--keep-trial` leaves a
+live trial alone.  Mutating commands recover a crashed switch before acting,
+while read-only `status` only reports `recovery_needed` / `recovery` (dry-run)
+and never mutates.
+
+`observer rollback` also works on an unconfirmed trial (returns to the last
+confirmed generation); `confirm` only promotes a trial, not an already confirmed
+generation (`action: none`).  `observer self rollback` returns the launcher to
+the previous Observer slot when its self-test passes; the current launcher
+ignores the CLI `--previous` value and uses the recorded previous slot.
 
 ### Exit codes
 
@@ -279,6 +323,10 @@ Prefer `observer candidate add` + `candidate test` + `activate` over an
 unattended switch for the first migrated generation. If anything fails, the
 old service remains available and the old tree is untouched.
 
+The implemented import helpers and the exact plan/export JSON are documented in
+[migration.md](migration.md) (`plan_migration` / `export_migration`); the CLI
+wiring is `observer migration plan|export`.
+
 ## 8. Rollback
 
 - **zapret generation:** `observer rollback` restores the previous confirmed
@@ -318,7 +366,7 @@ notification is caught by the next reconcile. No adapter changes Z1.
 
 | Adapter | How it protects the running Observer and where its code lives |
 |---|---|
-| **Portage** | Different `SLOT` per release (major.minor, e.g. `1.0.0` → SLOT `1.0`), each installed under `/usr/libexec/zapret-observer/portage/<version>/`. Multiple slots coexist. The ebuild only writes a notification and wakes the launcher; the launcher self-tests and atomically switches `/var/lib/zapret-observer/observer-current`. Keep the active slot out of `depclean` by having `net-misc/zapret-observer` in the world set, e.g. `emerge -n net-misc/zapret-observer`; pin a specific active slot with the slot-qualified atom `net-misc/zapret-observer:1.0` in `/var/lib/portage/world`. |
+| **Portage** | Full package version as `SLOT` (`SLOT="${PV}"`, e.g. `1.0.0` → SLOT `1.0.0`, so even `1.0.1` gets its own slot), each installed under `/usr/libexec/zapret-observer/portage/<version>/`. Multiple slots coexist and a patch release never replaces the previous slot. The ebuild only writes a notification and wakes the launcher; the launcher self-tests and atomically switches `/var/lib/zapret-observer/observer-current`. Keep the active slot out of `depclean` by having `net-misc/zapret-observer` in the world set, e.g. `emerge -n net-misc/zapret-observer`; pin a specific active slot with the slot-qualified atom `net-misc/zapret-observer:1.0.0` in `/var/lib/portage/world`. |
 | **pacman** | Package `zapret-observer` installs the candidate payload under `/usr/share/zapret-observer/candidate/<id>/` and the adapter/hook under `/usr/libexec/zapret-observer/pacman/`. The PostTransaction hook only queues a notification and sends SIGUSR1 to a verified launcher PID. The verified self-contained copy is staged outside package files (`/var/lib/zapret-observer/staging/<id>`); the active slot is never overwritten. Package removal stops only package-owned units and leaves `/var/lib/zapret` and `/var/lib/zapret-observer` intact. |
 | **Nix** | Candidate is a separate store path with its dependencies (`/nix/store/<hash>-...`). The dedicated Observer profile `/var/lib/zapret-observer/nix/profile` keeps generations (`profile-<n>-link`); GC roots keep candidate and reserve alive (`gc-roots/candidate-<id>`, `reserve-<id>`, with `nix store add-root --indirect --realise` when nix is available). Switching only that profile never touches `/nix/var/nix/profiles/system` and never runs `nixos-rebuild --rollback` for zapret. |
 
@@ -332,25 +380,38 @@ settled:
 
 - **Trust keys and revocation:** key owners, revocation rules, and who signs
   the manifest (TASK §7, pre-release item).
-- **Activation window and restart policy:** allowed pause during activation and
-  the exact confirm/rollback timing.
-- **Init support:** service behaviour in environments without systemd (an
-  equivalent launch contract or an explicit support limit is required);
-  `zapret.service` must track a specific worker process, and
-  `zapret-observer.service` runs separately.
+- **Activation window and restart policy:** `activate`/`confirm` default to a
+  ~5 s readiness wait before promoting or rolling back a trial; the longer
+  observation window, restart limits and non-systemd behaviour are still not
+  fully specified.
+- **Init support / production bindings:** the CLI binds `systemctl` calls to
+  the legacy unit `zapret_discord_youtube`, not `zapret.service`; missing
+  `systemctl` leaves service health unknown.  Adapter selection is controlled by
+  `OBSERVER_ADAPTERS` (comma list; default loads all adapters found in the
+  checkout/`OBSERVER_ADAPTER_ROOT`, with the first one active by default) and
+  `OBSERVER_NO_SERVICE=1` disables service calls.  A missing adapter root still
+  falls back to a `fake` adapter in the CLI rather than refusing to run.  The
+  canonical `zapret.service`/`zapret-observer.service` units and non-systemd
+  launch contract are not present in this tree.
 - **Narrow system helper:** exact privilege boundary for the unprivileged
   Observer to request an activation.
-- **Launcher/self-command layer:** `observer self status` and `observer self
-  rollback` are specified as stable launcher commands, but the current core
-  `observer --help` does not list a `self` subcommand; the launcher, the
-  `/var/lib/zapret-observer/observer-current` pointer and the canonical
-  systemd units remain to be wired in the launcher/observer tree.
+- **Launcher/self commands:** `observer self status|candidate|select|rollback`
+  now exist in the CLI and manage `/var/lib/zapret-observer` (`observer-current`,
+  `self.json`, `slots/`); the self-test executes `<slot>/observer --version` for
+  up to 30 s.  Missing pieces: `self rollback` does not honour the CLI
+  `--previous` value (it always uses the recorded previous slot), the canonical
+  systemd units are still not shipped by this tree, and combined `--json`
+  output for `migration plan|export` is produced by the CLI wrapper rather than
+  by `plan_migration`/`export_migration` themselves.
 - **Nix module:** the module wires a timer and an `update` oneshot; the flake
   and module evaluate under nix-instantiate, but the adapter's
   profile-generation switch and GC roots were exercised only against a
   sandboxed store layout with a fake `nix` binary, not a live `/nix/store`.
-- **Portage SLOT granularity:** major.minor slots are implemented; the design
-  text also mentions `SLOT=0`. TASK's per-release slot wins here.
+- **Portage SLOT granularity:** the full package version is the slot
+  (`SLOT="${PV}"`), so every release including patch versions has its own slot
+  and path; the design text also mentions `SLOT=0`, and TASK's per-release slot
+  wins here. An older slot may still be present until the launcher stops
+  pointing at it and `emerge --depclean` removes it.
 - **pacman unit snippets** are placeholders (their `ExecStart` is owned by the
   launcher/observer, not the package).
 - **Rollback of a non-systemd environment** and the fallback launch contract

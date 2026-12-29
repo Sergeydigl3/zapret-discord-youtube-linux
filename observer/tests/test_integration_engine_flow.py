@@ -78,6 +78,10 @@ class FlowTestCase(ObserverTestCase):
         self.register_candidate(core_adapter, version)
         binding = dict(binding or {})
         binding.setdefault("service_active", lambda: self.tmp_services["active"])
+        # Activation is a trial until the worker/rules are ready; these flow
+        # tests run against a ready fake instance unless a test overrides it.
+        binding.setdefault("worker", lambda active: "running")
+        binding.setdefault("rules", lambda active: "ok")
         observer = Observer(self.paths, adapter=core_adapter, probe=probe, binding=binding)
         return observer, core_adapter, None
 
@@ -96,13 +100,29 @@ class FlowTestCase(ObserverTestCase):
         self.assertTrue(report["ok"], report)
         return added["id"]
 
+    def activate_confirmed(self, observer, gen_id, **kwargs):
+        """Activate and promote to confirmed.
+
+        The engine activates a generation as a *trial* (TASK.md section 5)
+        and promotes it only when the worker/rules are ready.  These flow
+        tests bind a ready worker/rules, so a default activate() promotes
+        by itself; when the revision returns a pending trial we confirm it
+        explicitly so the test never depends on the old confirmed-activation
+        behaviour.
+        """
+        result = observer.activate(gen_id, **kwargs)
+        if observer.state.pending_id() == gen_id:
+            observer.confirm(gen_id, reason="test baseline")
+        self.assertTrue(observer.state.is_confirmed(gen_id), result)
+        return result
+
 
 class TestGenerationActivationFlow(FlowTestCase):
     def test_first_activation_has_no_previous_and_rollback_fails(self):
         probe = ScriptedHealthProbe([ProbeResult("ok", "ok")])
         observer, _adapter, _ref = self.make_observer(probe=probe)
         z2 = self.add_and_test(observer)
-        result = observer.activate(z2)
+        result = self.activate_confirmed(observer, z2)
         self.assertEqual(result["action"], "switched")
         self.assertEqual(observer.state.active_id(), z2)
         self.assertEqual(os.readlink(self.paths.current), "generations/" + z2)
@@ -116,9 +136,9 @@ class TestGenerationActivationFlow(FlowTestCase):
         probe = ScriptedHealthProbe([ProbeResult("ok", "ok")])
         observer, _adapter, _ref = self.make_observer(probe=probe)
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         z2 = self.add_and_test(observer, version="2.0.0")
-        observer.activate(z2, expected_active=z1)
+        self.activate_confirmed(observer, z2, expected_active=z1)
         self.assertEqual(observer.state.active_id(), z2)
         self.assertEqual(observer.state.previous_id(), z1)
         result = observer.rollback(reason="Z2 failed health")
@@ -151,7 +171,7 @@ class TestGenerationActivationFlow(FlowTestCase):
     def test_stale_expected_active_refuses_activation(self):
         observer, _adapter, _ref = self.make_observer()
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         z2 = self.add_and_test(observer, version="2.0.0")
         with self.assertRaises(CandidateRejected) as ctx:
             observer.activate(z2, expected_active="gen-0000000000000000")
@@ -170,10 +190,10 @@ class TestGenerationActivationFlow(FlowTestCase):
     def test_activation_does_not_touch_previous_generation_content(self):
         observer, _adapter, _ref = self.make_observer()
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         z2 = self.add_and_test(observer, version="2.0.0")
         before = snapshot_tree(os.path.join(self.paths.generations, z1))
-        observer.activate(z2, expected_active=z1)
+        self.activate_confirmed(observer, z2, expected_active=z1)
         after = snapshot_tree(os.path.join(self.paths.generations, z1))
         self.assertEqual(before, after, "Z1 snapshot must be immutable while Z2 runs")
 
@@ -181,7 +201,7 @@ class TestGenerationActivationFlow(FlowTestCase):
         probe = ScriptedHealthProbe([ProbeResult("unknown", "rate_limited")])
         observer, _adapter, _ref = self.make_observer(probe=probe)
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         z2 = self.add_and_test(observer, version="2.0.0")
         result = observer.health(context={})
         self.assertEqual(result["status"], "unknown")
@@ -214,7 +234,7 @@ class TestGenerationActivationFlow(FlowTestCase):
         }
         observer, _adapter, _ref = self.make_observer(binding=binding)
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         status = observer.status()
         self.assertEqual(status["health"], "unknown")
         self.assertEqual(status["reason"], "not_checked")
@@ -226,7 +246,7 @@ class TestGenerationActivationFlow(FlowTestCase):
     def test_status_never_requires_root_and_does_not_mutate_generations(self):
         observer, _adapter, _ref = self.make_observer()
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         before = snapshot_tree(os.path.join(self.paths.generations, z1))
         observer.status()
         self.assertEqual(before, snapshot_tree(os.path.join(self.paths.generations, z1)))
@@ -251,9 +271,9 @@ class TestObserverSlotLifecycle(FlowTestCase):
         probe = ScriptedHealthProbe([ProbeResult("ok", "ok")])
         observer, _adapter, _ref = self.make_observer(probe=probe)
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         z2 = self.add_and_test(observer, version="2.0.0")
-        observer.activate(z2, expected_active=z1)
+        self.activate_confirmed(observer, z2, expected_active=z1)
         # Mark Observer slot state (O2 active) in its own state file.
         with open(self.paths.state_file("observer.json"), "w", encoding="utf-8") as fh:
             json.dump({"active_version": "O2", "candidate_version": None}, fh)
@@ -266,9 +286,9 @@ class TestObserverSlotLifecycle(FlowTestCase):
     def test_policy_denied_rollback_is_exit_4_and_leaves_active(self):
         observer, _adapter, _ref = self.make_observer()
         z1 = self.add_and_test(observer, version="1.0.0")
-        observer.activate(z1)
+        self.activate_confirmed(observer, z1)
         z2 = self.add_and_test(observer, version="2.0.0")
-        observer.activate(z2, expected_active=z1)
+        self.activate_confirmed(observer, z2, expected_active=z1)
         with open(self.paths.policy_file, "w", encoding="utf-8") as fh:
             json.dump({"allow_rollback": False}, fh)
         observer.policy = type(observer.policy).load(self.paths)
@@ -291,7 +311,7 @@ class TestObserverSlotLifecycle(FlowTestCase):
         holder.acquire()
         try:
             with self.assertRaises(OpBusy) as ctx:
-                observer.activate(z2)
+                self.activate_confirmed(observer, z2)
             self.assertEqual(ctx.exception.exit_code, 3)
         finally:
             holder.release()

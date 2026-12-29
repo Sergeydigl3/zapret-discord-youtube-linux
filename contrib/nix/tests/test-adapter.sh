@@ -30,31 +30,41 @@ STORE="$HOME/nix/store"
 mkdir -p "$STORE"
 export ZAPRET_OBSERVER_NIX_STORE_ROOT="$STORE"
 export ZAPRET_OBSERVER_NIX_BIN="$SANDBOX/bin/nix"
+export ZAPRET_OBSERVER_NIX_ENV_BIN="$SANDBOX/bin/nix-env"
+export ZAPRET_OBSERVER_NIX_STORE_BIN="$SANDBOX/bin/nix-store"
 
-mkdir -p "$SANDBOX/bin"
-cat > "$SANDBOX/bin/nix" <<'FAKE'
+# Fake GC-root registry emulating Nix's $NIX_STATE_DIR/gcroots/auto: only
+# roots registered with `nix-store --add-root --indirect` are listed by
+# `nix-store --query --roots` and counted as roots.  A plain symlink is not.
+ROOTS_DIR="$SANDBOX/gcroots-auto"
+mkdir -p "$SANDBOX/bin" "$ROOTS_DIR"
+root_record() { printf '%s\n' "${root_key}"; }
+
+# ---- fake nix-env: --profile P --set PATH | --switch-generation N -------
+cat > "$SANDBOX/bin/nix-env" <<'FAKE'
 #!/usr/bin/env bash
-# Minimal fake for the adapter's calls:
-#   nix profile install --profile DIR --no-connect PATH
-#   nix store add-root LINK --indirect --realise
-# Emulates nix profile generation links: DIR/<name>-<n>-link and
-# DIR/<name> -> <name>-<n>-link.
+# Emulates the classic nix-env profile model:
+#   nix-env --profile DIR/<name> --set PATH
+#     -> DIR/<name>-<n>-link -> PATH ; DIR/<name> -> <name>-<n>-link (relative)
+#     -> registers the generation link as an indirect GC root
+#   nix-env --profile DIR/<name> --switch-generation N
+#     -> DIR/<name> -> <name>-<n>-link
 set -u
-case "${1:-}" in
-  profile)
-    shift; sub="${1:-}"; shift
-    if [[ "$sub" != "install" ]]; then echo "fake nix: unsupported profile subcommand $sub" >&2; exit 1; fi
-    profile=""; store_path=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --profile) profile="$2"; shift 2 ;;
-        --no-connect) shift ;;
-        *) store_path="$1"; shift ;;
-      esac
-    done
-    [[ -n "$profile" && -n "$store_path" ]] || { echo "fake nix: usage" >&2; exit 2; }
-    [[ -d "$store_path" ]] || { echo "fake nix: store path missing: $store_path" >&2; exit 1; }
-    name="$(basename "$profile")"; dir="$(dirname "$profile")"
+profile=""; mode=""; arg=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) profile="$2"; shift 2 ;;
+    --set) mode=set; arg="$2"; shift 2 ;;
+    --switch-generation) mode=switch; arg="$2"; shift 2 ;;
+    --list-generations) mode=list; shift ;;
+    *) shift ;;
+  esac
+done
+[[ -n "$profile" && -n "$mode" ]] || { echo "fake nix-env: usage" >&2; exit 2; }
+dir="$(dirname "$profile")"; name="$(basename "$profile")"
+case "$mode" in
+  set)
+    [[ -d "$arg" ]] || { echo "fake nix-env: store path missing: $arg" >&2; exit 1; }
     mkdir -p "$dir"
     last=0
     for link in "$dir"/"$name"-[0-9]*-link; do
@@ -64,20 +74,82 @@ case "${1:-}" in
     done
     next=$((last + 1))
     newlink="$dir/$name-$next-link"
-    ln -sfn "$store_path" "$newlink"
-    ln -sfn "$newlink" "$profile"
-    echo "fake nix: installed $store_path as $newlink"
+    ln -sfn "$arg" "$newlink"
+    ln -sfn "$name-$next-link" "$profile"
+    # register as indirect root like Nix does
+    key="$(printf '%s' "$newlink" | sha256sum | cut -d' ' -f1)"
+    ln -sfn "$newlink" "${FAKE_GCROOTS_AUTO:?}/$key"
+    echo "fake nix-env: set $arg as generation $next"
     ;;
-  store)
-    shift; [[ "${1:-}" == "add-root" ]] || { echo "fake nix: unsupported store subcommand" >&2; exit 1; }
-    link="${2:-}"; [[ -n "$link" ]] || exit 2
-    [[ -L "$link" ]] || { echo "fake nix: add-root target missing: $link" >&2; exit 1; }
-    echo "fake nix: rooted $link -> $(readlink "$link")"
+  switch)
+    link="$dir/$name-$arg-link"
+    [[ -L "$link" ]] || { echo "fake nix-env: no generation $arg" >&2; exit 1; }
+    ln -sfn "$name-$arg-link" "$profile"
+    echo "fake nix-env: switching profile to version $arg"
     ;;
-  *) echo "fake nix: unsupported command ${1:-}" >&2; exit 1 ;;
+  list)
+    for link in "$dir"/"$name"-[0-9]*-link; do
+      [[ -L "$link" ]] || continue
+      n="${link%-link}"; n="${n##*-}"
+      echo "   $n   (generation)"
+    done
+    ;;
 esac
 FAKE
-chmod +x "$SANDBOX/bin/nix"
+
+# ---- fake nix-store: --add-root LINK --indirect --realise PATH | --query --roots PATH
+cat > "$SANDBOX/bin/nix-store" <<'FAKE'
+#!/usr/bin/env bash
+# Emulates the only nix-store operations the adapter uses:
+#   nix-store --add-root LINK --indirect --realise PATH
+#   nix-store --query --roots PATH
+set -u
+roots_dir="${FAKE_GCROOTS_AUTO:?}"
+if [[ "${1:-}" == "--add-root" ]]; then
+  shift
+  link=""; target=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --indirect) shift ;;
+      --realise|--realize) target="$2"; shift 2 ;;
+      *) link="$1"; shift ;;
+    esac
+  done
+  [[ -n "$link" && -n "$target" ]] || { echo "fake nix-store: usage" >&2; exit 2; }
+  [[ -e "$target" ]] || { echo "fake nix-store: no such path $target" >&2; exit 1; }
+  ln -sfn "$target" "$link"
+  key="$(printf '%s' "$link" | sha256sum | cut -d' ' -f1)"
+  ln -sfn "$link" "$roots_dir/$key"
+  echo "$link"
+  exit 0
+fi
+if [[ "${1:-}" == "--query" && "${2:-}" == "--roots" ]]; then
+  target="${3:-}"
+  [[ -n "$target" ]] || exit 2
+  found=0
+  for r in "$roots_dir"/*; do
+    [[ -L "$r" ]] || continue
+    link="$(readlink "$r")"
+    if [[ -L "$link" && "$(readlink "$link")" == "$target" ]]; then
+      echo "$link -> $target"
+      found=1
+    fi
+  done
+  # stale links are pruned like nix does; a plain symlink is never reported
+  exit 0
+fi
+echo "fake nix-store: unsupported command ${1:-}" >&2
+exit 1
+FAKE
+
+# minimal nix binary (adapter only calls nix-env/nix-store now)
+cat > "$SANDBOX/bin/nix" <<'FAKE'
+#!/usr/bin/env bash
+echo "fake nix: $*" >&2
+exit 1
+FAKE
+chmod +x "$SANDBOX/bin/nix" "$SANDBOX/bin/nix-env" "$SANDBOX/bin/nix-store"
+export FAKE_GCROOTS_AUTO="$ROOTS_DIR"
 
 # ---- helpers -------------------------------------------------------------
 # A valid Nix store path is <store>/<32 base32 chars>-<name>.  The adapter's
@@ -148,6 +220,23 @@ out2="$("$ADAPTER" prepare --ref-text "$REF1" --json)"; rc=$?
 assert_exit "prepare O1 idempotent exit 0" "$rc" 0
 assert_eq "prepare idempotent same staged dir" "$(printf '%s' "$out2" | jget 'd["launch_ref"]["staged_dir"]')" "$ZAPRET_OBSERVER_NIX_STATE/staging/O1"
 
+# ---- 2b. real GC roots: only nix-store --add-root registers a root --------
+root_listed() { "$SANDBOX/bin/nix-store" --query --roots "$1" 2>/dev/null | grep -qF "$2"; }
+root_listed "$S1" "$ZAPRET_OBSERVER_NIX_STATE/gc-roots/candidate-O1" && pass "candidate-O1 root is registered in the nix roots registry" || fail "candidate-O1 root is registered in the nix roots registry"
+# A plain symlink in the same directory is NOT a GC root (no registry entry).
+ln -sfn "$S1" "$ZAPRET_OBSERVER_NIX_STATE/gc-roots/plain-not-a-root"
+root_listed "$S1" "$ZAPRET_OBSERVER_NIX_STATE/gc-roots/plain-not-a-root" && fail "plain symlink must not be a registered root" || pass "plain symlink is not a registered GC root"
+rm -f "$ZAPRET_OBSERVER_NIX_STATE/gc-roots/plain-not-a-root"
+# Without nix-store the adapter must fail loudly instead of trusting a symlink.
+# Use a fresh candidate id so the missing-tool path is not masked by an
+# already-registered root.
+REF1B="$(make_ref_text O1B "$H1" 1.0 "$S1")"
+rc=$(ZAPRET_OBSERVER_NIX_STORE_BIN=/nonexistent/nix-store "$ADAPTER" retain --ref-text "$REF1B" --json >/dev/null 2>&1; echo $?)
+assert_exit "retain without nix-store fails (no symlink-as-root) -> 4" "$rc" 4
+[[ -z "$(ls "$ZAPRET_OBSERVER_NIX_STATE/gc-roots" 2>/dev/null | grep -F candidate-O1B)" ]] && pass "no GC root left behind when nix-store is unavailable" || fail "no GC root left behind when nix-store is unavailable"
+rc=$(ZAPRET_OBSERVER_NIX_STORE_BIN=/nonexistent/nix-store "$ADAPTER" prepare --ref-text "$REF1B" --json >/dev/null 2>&1; echo $?)
+assert_exit "prepare without nix-store fails -> 4" "$rc" 4
+
 # ---- 3. select CAS --------------------------------------------------------
 out="$("$ADAPTER" select --ref-text "$REF1" --expected-active "" --json 2>/dev/null)"; rc=$?
 assert_exit "select O1 with expected empty" "$rc" 0
@@ -213,6 +302,15 @@ for p in current previous state generations; do
         fail "adapter must not create /var/lib/zapret/$p";
     else pass "adapter did not touch /var/lib/zapret/$p"; fi
 done
+
+# ---- 8. profile switch requires nix-env (no silent symlink-only switch) -----
+BEFORE_PROFILE="$(readlink "$ZAPRET_OBSERVER_NIX_PROFILE" 2>/dev/null || true)"
+BEFORE_GEN="$("$ADAPTER" status --json | jget 'd["current_generation"]')"
+rc=$(ZAPRET_OBSERVER_NIX_ENV_BIN=/nonexistent/nix-env "$ADAPTER" select --ref-text "$REF2" --expected-active "$("$ADAPTER" status --json | jget 'd["active"]["id"]')" --json >/dev/null 2>&1; echo $?)
+assert_exit "select without nix-env fails -> 4" "$rc" 4
+AFTER_GEN="$("$ADAPTER" status --json | jget 'd["current_generation"]')"
+assert_eq "profile generation unchanged after failed select" "$AFTER_GEN" "$BEFORE_GEN"
+assert_eq "profile link unchanged after failed select" "$(readlink "$ZAPRET_OBSERVER_NIX_PROFILE" 2>/dev/null || true)" "$BEFORE_PROFILE"
 
 echo
 PASS=$PASS FAIL=$FAIL

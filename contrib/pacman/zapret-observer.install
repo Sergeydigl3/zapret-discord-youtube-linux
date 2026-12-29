@@ -2,24 +2,27 @@
 #
 # Package-owned files only.  This script never touches /var/lib/zapret/current
 # or /var/lib/zapret/previous, never starts/stops zapret.service and never
-# selects a generation.  It only reloads the units shipped by this package and
-# notifies the launcher that a candidate package was installed.
+# selects a generation.  It reloads the units shipped by this package, enables
+# the notification-reconcile timer, and notifies the launcher that a candidate
+# package was installed.
 post_install() {
     systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now zapret-observer-pacman-sync.timer >/dev/null 2>&1 || true
     if [[ -x /usr/libexec/zapret-observer/pacman/notify.sh ]]; then
         /usr/libexec/zapret-observer/pacman/notify.sh install "${1:-}" >/dev/null 2>&1 || true
     fi
 }
 post_upgrade() {
     systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now zapret-observer-pacman-sync.timer >/dev/null 2>&1 || true
     if [[ -x /usr/libexec/zapret-observer/pacman/notify.sh ]]; then
         /usr/libexec/zapret-observer/pacman/notify.sh upgrade "${1:-}" >/dev/null 2>&1 || true
     fi
 }
 pre_remove() {
-    # Leave launcher/observer state intact; only stop units this package owns.
+    # Leave launcher/observer state intact; only stop the timer this package
+    # ships.  zapret.service is not package-owned and is never touched.
     systemctl stop zapret-observer-pacman-sync.timer >/dev/null 2>&1 || true
-    systemctl stop zapret-observer-launcher.socket >/dev/null 2>&1 || true
 }
 post_remove() {
     systemctl daemon-reload >/dev/null 2>&1 || true

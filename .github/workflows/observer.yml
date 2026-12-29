@@ -1,0 +1,74 @@
+name: observer
+
+on:
+  push:
+    paths:
+      - "observer/**"
+      - "contrib/**"
+      - "ci/observer.sh"
+      - ".github/workflows/observer.yml"
+  pull_request:
+    paths:
+      - "observer/**"
+      - "contrib/**"
+      - "ci/observer.sh"
+      - ".github/workflows/observer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observer:
+    name: Observer v1 suite (python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Verify stdlib-only (no third-party packages)
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib, sys
+          allowed = set(sys.stdlib_module_names) | {"observer", "contrib"}
+          bad = []
+          for path in pathlib.Path("observer").rglob("*.py"):
+              tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      names = [a.name.split(".")[0] for a in node.names]
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      names = [node.module.split(".")[0]]
+                  else:
+                      continue
+                  for name in names:
+                      if name not in allowed:
+                          bad.append("%s:%d imports %s" % (path, node.lineno, name))
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          print("observer package imports stdlib only")
+          PY
+
+      - name: Run Observer CI harness
+        run: bash ci/observer.sh -v
+        env:
+          CI_OBSERVER_PYTHON: python3
+
+      - name: Upload CI logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: observer-ci-logs-${{ matrix.python }}
+          path: |
+            /tmp/zapret-observer-ci.*
+          if-no-files-found: ignore

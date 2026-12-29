@@ -3,13 +3,14 @@
 #
 # zapret-observer: Portage delivery adapter for Observer v1 (TASK.md section 4).
 #
-# SLOT semantics (TASK.md section 3, Portage row): every release gets its own
-# SLOT (major.minor), installed into its own path
-#   /usr/libexec/zapret-observer/portage/<version>/
-# so Portage can hold several Observer releases side by side.  Portage NEVER
-# switches the active Observer pointer on install: pkg_postinst only records a
-# notification for the launcher.  The launcher/observer self-tests the new
-# release and atomically switches
+# SLOT semantics (TASK.md section 3, Portage row): every release -- including a
+# patch release -- gets its own SLOT (the full package version, e.g. 1.0.0 or
+# 1.0.1) and its own path /usr/libexec/zapret-observer/portage/<version>/,
+# so Portage can hold several Observer releases side by side and installing
+# 1.0.1 never replaces the 1.0.0 slot.  Portage NEVER switches the active
+# Observer pointer on install: pkg_postinst only records a notification for the
+# launcher.  The launcher/observer self-tests the new release and atomically
+# switches
 #   /var/lib/zapret-observer/observer-current -> /usr/libexec/zapret-observer/portage/<version>
 # itself.  This package never touches /var/lib/zapret/current, /var/lib/zapret/state,
 # /var/lib/zapret/generations or /Applications/zapret.
@@ -23,8 +24,9 @@ HOMEPAGE="https://github.com/zavorateam/zapret-discord-youtube-linux"
 SRC_URI=""
 
 LICENSE="MIT"
-# One SLOT per release (major.minor): parallel Observer releases coexist.
-SLOT="$(ver_cut 1-2)"
+# One SLOT per release, including every patch version: 1.0.0 and 1.0.1 are
+# separate slots with separate paths and coexisting installs.
+SLOT="${PV}"
 KEYWORDS="~amd64 ~arm64 ~x86"
 IUSE=""
 
@@ -82,11 +84,16 @@ src_compile() {
 src_install() {
 	local slotdir="${OBSERVER_SLOT_ROOT}/${PV}"
 	local metadir="${OBSERVER_META_ROOT}/${PV}"
+	local libdir="${slotdir}/lib"
 
-	# This release's own read-only code tree (distinct per version/slot).
-	insinto "${slotdir}"
-	doins -r "${S}/core" || die
-	insinto "${slotdir}/cli"
+	# The importable package for this slot: <slot>/lib/observer/.  The entry
+	# script puts <slot>/lib first on sys.path, so ``observer.core`` and
+	# ``observer.cli`` always resolve to THIS slot's copy.
+	insinto "${libdir}/observer"
+	doins "${S}/__init__.py" || die
+	insinto "${libdir}/observer/core"
+	doins "${S}/core/"*.py || die
+	insinto "${libdir}/observer/cli"
 	doins "${S}/cli/"*.py || die
 
 	# Adapter (delivery contract) is installed once per slot so a release
@@ -103,6 +110,11 @@ src_install() {
 	exeinto "${slotdir}"
 	newexe "${FILESDIR}/observer-entry" "observer" || die
 
+	# Slot marker with the exact version (patch releases included).
+	printf '%s\n' "${PV}" > "${T}/SLOT" || die
+	insinto "${slotdir}"
+	doins "${T}/SLOT" || die
+
 	# Candidate metadata for the launcher (read-only, per slot).
 	local digest
 	digest=$(sha256sum "${S}/core/adapter.py" "${S}/core/engine.py" | sha256sum | cut -d' ' -f1)
@@ -110,6 +122,7 @@ src_install() {
 	cat > "${T}/meta.json" <<-EOF || die
 	{
 	  "api": 1,
+	  "protocol": 1,
 	  "adapter": "portage",
 	  "package": "net-misc/zapret-observer",
 	  "version": "${PV}",

@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic reconcile of zapret-observer package notifications
+Description=Periodic reconcile wake-up for the zapret-observer launcher
 
 [Timer]
 OnBootSec=2min

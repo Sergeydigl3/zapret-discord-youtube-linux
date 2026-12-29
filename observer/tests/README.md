@@ -23,7 +23,11 @@ python3 -W error::ResourceWarning -m unittest \
 python3 -m unittest observer.tests.test_integration_lifecycle -v
 ```
 
-`ci/observer.sh` options: `--unit-only` (skip integration and contrib),
+`ci/observer.sh` auto-discovers **every** `observer/tests/test_*.py` (core, launcher,
+migration, generation-recovery, integration) — there is no allowlist; a file on
+disk that unittest discovery does not collect fails the run. It runs core/launcher
+and all integration modules, a discovery-completeness check, a compile check,
+CLI smoke and contrib adapter tests. Options: `--unit-only` (skip integration and contrib),
 `--no-contrib`, `-v`, and `CI_OBSERVER_PYTHON=python3.11` to pick the
 interpreter. The script exits non-zero if any step fails. It also runs
 `observer/tests/test_core.py` when present (owned by the core agent) and every
@@ -39,7 +43,9 @@ finds (each adapter test sandboxes itself).
 | `test_integration_lifecycle.py` | generation publish/immutability, atomic switch, rollback, interrupted transaction recovery, lock (incl. cross-process), pointer invariants |
 | `test_integration_lists_health_adapter.py` | additive user-list merge/idempotency/exclusions/deleted entries, list validation and diff; health `unknown` vs `failed` vs `degraded`; adapter protocol, policy, repeated notification, active-changed refusal |
 | `test_integration_engine_flow.py` | engine-level O1/O2 + Z1/Z2 flow with fake adapter and scripted probe: activate → rollback, quarantine, stale expected-active, health decision table, policy/lock exit codes |
-| `test_integration_cli.py` | subprocess CLI: `status --json` one object/exit 0, JSON error objects, exit codes 2/3/4/7, diagnostics only on stderr, script entrypoint |
+| `test_integration_cli.py` | subprocess CLI: `status --json` one object/exit 0, JSON error objects, exit codes 2/3/4/7, diagnostics only on stderr, script entrypoint, `self status` |
+| `test_integration_independence.py` | O/Z cycle independence: launcher slot switch/rollback leaves `/var/lib/zapret` byte-identical and never stages Z; engine activate/rollback leaves launcher `observer-current`/`self.json`/slots untouched; repeated Observer notification is a no-op; `status` is read-only (no recovery, tx marker kept, trial not reverted) |
+| `test_integration_trial.py` | trial activation (`current.json confirmed=false`), `confirm_ready` promotion, startup failure -> rollback + quarantine (`CandidateRejected` exit 6), explicit `abort_trial`/`rollback` of a trial, crash with unconfirmed Z -> `reverted_trial` on `recover()`, damaged confirmed previous -> exit 7 |
 
 ## Expected Observer API (as bound by these tests)
 
@@ -129,5 +135,12 @@ exactly one JSON object and diagnostics go to stderr.
 * `test_integration_engine_flow.py` registers candidates whose id is
   `<source>-<version>` because that is how the engine derives the id for a
   candidate not returned by `adapter.discover()`.
+* `.github/workflows/observer.yml` runs `bash ci/observer.sh -v` on python
+  3.11/3.12 on ubuntu-latest, plus a stdlib-only import check.
+* Z2 is activated as a trial: `activate()` writes `confirmed=false`, and tests
+  that need a confirmed baseline call `confirm()` (or `confirm_ready()`) when the
+  engine leaves the trial pending — they never depend on the old confirmed-activation
+  behaviour. `status` must not call mutating recovery; recovery happens in
+  `recover()` / at the start of mutating commands.
 * Resource warnings are treated as errors in `ci/observer.sh`; keep new code
   in tests on the `read_text` / `read_bytes` helpers from `_harness.py`.

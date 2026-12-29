@@ -23,7 +23,21 @@
   outputs = { self, nixpkgs, flake-utils }:
     let
       version = "1.0.0";
-      observerSrc = ../..;
+      # The Observer core lives at the repository root (observer/), one level
+      # above the flake directory (contrib/nix).  In the git layout
+      # (git+file://...?dir=contrib/nix, or a github: flake with ?dir=) the
+      # flake source is the whole repo, so ../.. resolves to it and contains
+      # observer/.  A bare path:.../contrib/nix flake copies only this
+      # subdirectory, ../.. would escape the flake source and (in pure eval)
+      # pathExists is false -- refuse that with a clear message instead of
+      # silently packaging an unrelated parent directory.
+      repoRoot = ../..;
+      observerSrc =
+        if builtins.pathExists (repoRoot + "/observer")
+        then repoRoot
+        else throw ("zapret-observer: the Observer core (observer/) was not found at ../.. from the flake. "
+          + "Use the flake from its git repository (nix build 'git+file://<repo>?dir=contrib/nix#zapret-observer') "
+          + "or as a flake input pointing at the repository, not as a standalone path: copy of contrib/nix.");
       # Per-system outputs: packages.default, packages.zapret-observer,
       # packages.zapretObserver and a shell check.
       perSystem = flake-utils.lib.eachDefaultSystem (system:
@@ -45,7 +59,7 @@
             # Shell-level check only: the adapter's own test suite is run by CI
             # (ci/observer.sh), which sandboxes the store root itself.
             test -x ${zapretObserver}/bin/zapret-observer-nix-adapter
-            test -f ${zapretObserver}/share/zapret-observer/nix/adapter.py
+            test -f ${zapretObserver}/share/zapret-observer/nix/adapter/adapter.py
             touch $out
           '';
         });

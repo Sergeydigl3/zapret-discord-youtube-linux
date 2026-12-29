@@ -378,6 +378,22 @@ def _safe_store_path(path: str, store_root: str = "/nix/store") -> bool:
     return bool(re.match(r"^[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+$", tail))
 
 
+def _sibling_binary(primary: str, name: str) -> str | None:
+    """Return <dir of primary>/<name> when primary is an absolute path and the
+    sibling exists and is executable; otherwise None.
+
+    On a NixOS host the nix, nix-env and nix-store binaries live in the same
+    store path's bin/.  When ZAPRET_OBSERVER_NIX_BIN points at a fake binary
+    (tests) the fake directory may provide nix-env/nix-store siblings too.
+    """
+    if not primary or os.sep not in primary:
+        return None
+    candidate = os.path.join(os.path.dirname(os.path.abspath(primary)), name)
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Paths / configuration (sandboxable through environment variables)
 # ---------------------------------------------------------------------------
@@ -404,6 +420,12 @@ class Paths:
         self.lock_timeout = float(os.environ.get("ZAPRET_OBSERVER_NIX_LOCK_TIMEOUT", "10"))
         # Nix binary; a fake is allowed in tests (no real nix store needed).
         self.nix = os.environ.get("ZAPRET_OBSERVER_NIX_BIN", "nix")
+        # Companion Nix CLIs.  The adapter needs the classic nix-env/nix-store
+        # tools: nix-env --set creates a generation per candidate and registers
+        # its profile-N-link as a real GC root; nix-store --add-root registers an
+        # indirect GC root (nix 2.24 has no `nix store add-root` subcommand).
+        self.nix_env = os.environ.get("ZAPRET_OBSERVER_NIX_ENV_BIN") or _sibling_binary(self.nix, "nix-env") or "nix-env"
+        self.nix_store = os.environ.get("ZAPRET_OBSERVER_NIX_STORE_BIN") or _sibling_binary(self.nix, "nix-store") or "nix-store"
         # Store prefix: /nix/store on real systems; overridable for sandboxes.
         self.store_root = os.environ.get("ZAPRET_OBSERVER_NIX_STORE_ROOT", "/nix/store").rstrip("/")
         # System profile guard: these profiles must never be switched by us.
@@ -461,15 +483,19 @@ class Lock:
 # Nix profile generation management
 # ---------------------------------------------------------------------------
 class NixProfile:
-    """A dedicated Nix profile (nix profile --profile <dir>).
+    """A dedicated Nix profile managed with the classic nix-env profile model.
 
     Generations live in <dir>/<name>-<n>-link, the current generation is
-    <dir>/<name> (a symlink), exactly like nix-env / nix profile.
+    <dir>/<name> (a relative symlink to <name>-<n>-link).  Switching uses
+    `nix-env --profile <profile> --set <store_path>`, which creates a new
+    generation per candidate AND registers the generation link as a real
+    GC root (unlike `nix profile install`, which does not create a new
+    generation when the package name is unchanged and rejects --no-connect).
     """
 
-    def __init__(self, profile: Path, nix: str = "nix", store_root: str = "/nix/store"):
+    def __init__(self, profile: Path, nix_env: str = "nix-env", store_root: str = "/nix/store"):
         self.profile = profile
-        self.nix = nix
+        self.nix_env = nix_env
         self.store_root = store_root.rstrip("/")
         self.name = profile.name
         self.parent = profile.parent
@@ -486,6 +512,22 @@ class NixProfile:
                 links.append((int(m.group(1)), child))
         links.sort(key=lambda item: item[0])
         return links
+
+    def meta_path(self, generation: int) -> Path:
+        """Sidecar metadata for a generation.
+
+        Kept OUTSIDE the profile directory: nix-env scans profile-* entries
+        there and would try to treat e.g. profile-1-link.meta as a profile
+        link (read_symlink error).  Lives under <state>/generations/.
+        """
+        return self.parent / "generations" / f"{self.name}-{generation}.meta"
+
+    def read_meta(self, generation: int) -> dict[str, str]:
+        return _read_kv(self.meta_path(generation))
+
+    def write_meta(self, generation: int, pairs: dict[str, str]) -> None:
+        self.meta_path(generation).parent.mkdir(parents=True, exist_ok=True)
+        _write_kv(self.meta_path(generation), pairs)
 
     def _profile_link_target(self) -> Path | None:
         """Path the profile symlink points at, or None if not a symlink.
@@ -518,7 +560,7 @@ class NixProfile:
                     "link": str(link),
                     "path": os.path.realpath(link),
                     "active": num == self.current_generation(),
-                    "meta": _read_kv(link.parent / (link.name + ".meta")),
+                    "meta": self.read_meta(num),
                 }
             )
         return rows
@@ -530,30 +572,37 @@ class NixProfile:
         return os.path.realpath(target_path)
 
     # -- mutation -------------------------------------------------------
-    def _run_nix(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def _run_nix_env(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(
-                [self.nix, *args],
+                [self.nix_env, *args],
                 capture_output=True,
                 text=True,
                 timeout=600,
                 check=False,
             )
         except FileNotFoundError:
-            raise AdapterError(EXIT_POLICY, f"nix binary not found: {self.nix!r}", reason="nix_missing")
+            raise AdapterError(
+                EXIT_POLICY,
+                f"nix-env binary not found: {self.nix_env!r} (nix-env is required to create profile generations)",
+                reason="nix_env_missing",
+            )
         except subprocess.TimeoutExpired:
-            raise AdapterError(EXIT_RECOVERY, "nix profile operation timed out", reason="nix_timeout")
+            raise AdapterError(EXIT_RECOVERY, "nix-env operation timed out", reason="nix_timeout")
 
     def switch_to_store_path(self, store_path: str) -> int:
-        """Install *store_path* as a new generation of this dedicated profile."""
+        """Set *store_path* as a new generation of this dedicated profile.
+
+        Uses `nix-env --profile <profile> --set <store_path>`: one generation
+        per candidate store path and a real GC root for every generation link.
+        """
         if not _safe_store_path(store_path, self.store_root):
             raise AdapterError(EXIT_BAD_REQUEST, f"not a nix store path: {store_path!r}", reason="bad_store_path")
         if not os.path.exists(store_path):
             raise AdapterError(EXIT_NO_DATA, f"store path not present: {store_path}", reason="store_path_missing")
-        # The profile symlink must not exist as a directory; nix profile
-        # (or nix-env) creates it as a symlink to the newest generation.
-        # An empty leftover directory with no generations is cleaned up; a
-        # non-empty directory is a different profile and must not be replaced.
+        # The profile path must be absent or a symlink (tolerant of an empty
+        # leftover directory); a non-empty directory is a different profile and
+        # must never be replaced.
         if self.profile.exists() and not self.profile.is_symlink():
             if self.profile.is_dir() and not any(self.profile.iterdir()) and not self.generation_links():
                 self.profile.rmdir()
@@ -563,17 +612,27 @@ class NixProfile:
                     f"profile path is not a symlink: {self.profile}",
                     reason="profile_not_symlink",
                 )
-        proc = self._run_nix(["profile", "install", "--profile", str(self.profile), "--no-connect", store_path])
+        before = self.current_generation()
+        proc = self._run_nix_env(["--profile", str(self.profile), "--set", store_path])
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-            message = detail[-1] if detail else f"nix profile install failed ({proc.returncode})"
-            raise AdapterError(EXIT_POLICY, message, reason="nix_profile_install_failed")
+            message = detail[-1] if detail else f"nix-env --set failed ({proc.returncode})"
+            raise AdapterError(EXIT_POLICY, message, reason="nix_profile_set_failed")
         gen = self.current_generation()
-        if gen <= 0:
-            raise AdapterError(EXIT_RECOVERY, "profile switched but no generation was found", reason="no_generation")
-        link = self.parent / f"{self.name}-{gen}-link"
-        _write_kv(
-            link.parent / (link.name + ".meta"),
+        if gen <= 0 or gen == before or not self.profile.is_symlink():
+            raise AdapterError(
+                EXIT_RECOVERY,
+                f"nix-env --set did not create a new profile generation (before={before}, after={gen})",
+                reason="no_generation",
+            )
+        if self.active_store_path() != store_path:
+            raise AdapterError(
+                EXIT_RECOVERY,
+                f"profile generation {gen} does not point at {store_path} (it points at {self.active_store_path()})",
+                reason="generation_mismatch",
+            )
+        self.write_meta(
+            gen,
             {
                 "store_path": store_path,
                 "switched_at": _now(),
@@ -586,8 +645,11 @@ class NixProfile:
     def rollback_to(self, generation: int) -> None:
         """Point the dedicated profile back at an existing generation.
 
-        This is a local symlink swap inside the dedicated profile directory --
-        it never touches the system profile and never runs nixos-rebuild.
+        Uses `nix-env --profile <profile> --switch-generation N` when the
+        binary is available (this is the official profile operation and keeps
+        the `profile -> profile-N-link` relative symlink layout), falling back
+        to the equivalent atomic local symlink swap.  It never touches the
+        system profile and never runs nixos-rebuild.
         """
         if generation <= 0:
             raise AdapterError(EXIT_BAD_REQUEST, f"bad generation: {generation}", reason="bad_generation")
@@ -597,24 +659,40 @@ class NixProfile:
         target = os.path.realpath(link)
         if not target or not os.path.exists(target):
             raise AdapterError(EXIT_RECOVERY, f"generation {generation} target is missing", reason="generation_broken")
-        # Relative or absolute? Keep the same convention as the existing link.
-        _atomic_symlink(str(link), self.profile)
+        if self.current_generation() == generation:
+            return
+        try:
+            proc = self._run_nix_env(["--profile", str(self.profile), "--switch-generation", str(generation)])
+        except AdapterError:
+            proc = None
+        if proc is not None and proc.returncode == 0 and self.current_generation() == generation:
+            return
+        # Equivalent of nix-env --switch-generation: relative symlink, as
+        # nix-env/nix profile create it.
+        _atomic_symlink(f"{self.name}-{generation}-link", self.profile)
+        if self.current_generation() != generation:
+            raise AdapterError(EXIT_RECOVERY, f"failed to switch to generation {generation}", reason="switch_failed")
 
 
 # ---------------------------------------------------------------------------
 # GC roots
 # ---------------------------------------------------------------------------
 class GcRoots:
-    """Permanent GC roots for the candidate and the reserve (TASK.md section 3).
+    """Real GC roots for the candidate and the reserve (TASK.md section 3).
 
-    Roots are symlinks under <state>/gc-roots/.  nix store add-root makes them
-    official when nix is available; when nix is unavailable (tests, sandbox)
-    the symlink alone still records the reachability we rely on.
+    A plain symlink is NOT a GC root: only a root registered with
+    `nix-store --add-root <link> --indirect --realise <store_path>` (Nix
+    records it under $NIX_STATE_DIR/gcroots/auto -> <link>) is honoured by
+    the garbage collector.  `nix store add-root` does not exist in Nix 2.24.
+
+    add() fails loudly (exit 7) when the root cannot be registered; has()
+    verifies registration via `nix-store --query --roots <store_path>`, it
+    never treats a dangling/plain symlink as proof.
     """
 
-    def __init__(self, root_dir: Path, nix: str = "nix"):
+    def __init__(self, root_dir: Path, nix_store: str = "nix-store"):
         self.root_dir = root_dir
-        self.nix = nix
+        self.nix_store = nix_store
 
     def root_for(self, ref: Ref) -> Path:
         name = "candidate-" + ref.id
@@ -623,31 +701,84 @@ class GcRoots:
     def reserve_root_for(self, ref: Ref) -> Path:
         return self.root_dir / ("reserve-" + ref.id)
 
-    def _nix_add_root(self, link: Path, target: str) -> bool:
+    def _run_nix_store(self, args: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
         try:
-            proc = subprocess.run(
-                [self.nix, "store", "add-root", str(link), "--indirect", "--realise"],
+            return subprocess.run(
+                [self.nix_store, *args],
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=timeout,
                 check=False,
             )
-            return proc.returncode == 0
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return False
+        except FileNotFoundError:
+            raise AdapterError(
+                EXIT_POLICY,
+                f"nix-store binary not found: {self.nix_store!r} (nix-store --add-root is required for GC roots)",
+                reason="nix_store_missing",
+            )
+        except subprocess.TimeoutExpired:
+            raise AdapterError(EXIT_RECOVERY, "nix-store operation timed out", reason="nix_store_timeout")
 
     def add(self, ref: Ref, store_path: str, *, reserve: bool = False) -> Path:
+        """Register *store_path* as a real indirect GC root at the link path.
+
+        The root is created by nix-store (it replaces any existing symlink at
+        the link path); the return value is the link path.  Raises
+        AdapterError(EXIT_RECOVERY) when registration is not confirmed.
+        """
         self.root_dir.mkdir(parents=True, exist_ok=True)
         link = self.reserve_root_for(ref) if reserve else self.root_for(ref)
-        _atomic_symlink(store_path, link)
-        self._nix_add_root(link, store_path)
+        proc = self._run_nix_store(["--add-root", str(link), "--indirect", "--realise", store_path])
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            message = detail[-1] if detail else f"nix-store --add-root failed ({proc.returncode})"
+            raise AdapterError(
+                EXIT_RECOVERY,
+                f"cannot register GC root {link} -> {store_path}: {message}",
+                reason="gc_root_failed",
+            )
+        if not link.is_symlink() or os.path.realpath(link) != os.path.realpath(store_path):
+            raise AdapterError(
+                EXIT_RECOVERY,
+                f"nix-store --add-root did not create {link} -> {store_path}",
+                reason="gc_root_failed",
+            )
+        if not self._is_registered(link, store_path):
+            raise AdapterError(
+                EXIT_RECOVERY,
+                f"GC root {link} is not registered for {store_path}",
+                reason="gc_root_not_registered",
+            )
         return link
 
+    def _is_registered(self, link: Path, store_path: str) -> bool:
+        """True when nix-store reports *link* as a root of *store_path*."""
+        proc = self._run_nix_store(["--query", "--roots", store_path], timeout=60)
+        if proc.returncode != 0:
+            return False
+        want = str(link)
+        for line in (proc.stdout or "").splitlines():
+            root = line.split(" -> ", 1)[0].strip()
+            if root == want:
+                return True
+        return False
+
     def has(self, ref: Ref, *, reserve: bool = False) -> bool:
+        """A root exists only if registered with nix, not merely a symlink."""
         link = self.reserve_root_for(ref) if reserve else self.root_for(ref)
-        return link.is_symlink() and os.path.exists(link)
+        if not link.is_symlink():
+            return False
+        target = os.path.realpath(link)
+        if not target or not os.path.exists(target):
+            return False
+        try:
+            return self._is_registered(link, target)
+        except AdapterError:
+            return False
 
     def remove(self, ref: Ref, *, reserve: bool = False) -> None:
+        """Drop the root link.  The indirect root record becomes stale and is
+        pruned by Nix on the next GC / --query --roots."""
         link = self.reserve_root_for(ref) if reserve else self.root_for(ref)
         try:
             link.unlink()
@@ -719,8 +850,8 @@ class NixAdapter:
     def __init__(self, paths: Paths | None = None):
         self.p = paths or Paths()
         self.p.guard()
-        self.profile = NixProfile(self.p.profile, self.p.nix, store_root=self.p.store_root)
-        self.gc = GcRoots(self.p.gc_roots, self.p.nix)
+        self.profile = NixProfile(self.p.profile, self.p.nix_env, store_root=self.p.store_root)
+        self.gc = GcRoots(self.p.gc_roots, self.p.nix_store)
 
     # ---- metadata helpers ----------------------------------------------
     def _meta_path(self, candidate_id: str) -> Path:
@@ -971,7 +1102,7 @@ class NixAdapter:
         gen = self.profile.current_generation()
         if gen <= 0:
             return {}
-        return _read_kv(self.profile.parent / f"{self.profile.name}-{gen}-link.meta")
+        return self.profile.read_meta(gen)
 
     def select(self, ref: Ref, expected_active: Any = None) -> Any:
         ref = Ref.from_object(ref)
@@ -1020,9 +1151,8 @@ class NixAdapter:
                 self.gc.add(prev_ref, current_store, reserve=True)
             self.gc.add(ref, store_path)
             gen = self.profile.switch_to_store_path(store_path)
-            link = self.profile.parent / f"{self.profile.name}-{gen}-link"
-            _write_kv(
-                link.parent / (link.name + ".meta"),
+            self.profile.write_meta(
+                gen,
                 {
                     "id": ref.id,
                     "hash": ref.hash,
@@ -1078,7 +1208,7 @@ class NixAdapter:
             if not link.is_symlink() or not os.path.exists(os.path.realpath(link)):
                 raise AdapterError(EXIT_RECOVERY, f"cannot restore generation {generation}: missing", reason="generation_missing")
             self.profile.rollback_to(generation)
-            meta = _read_kv(link.parent / (link.name + ".meta"))
+            meta = self.profile.read_meta(generation)
             # A generation rolled back to becomes the reserve of the current one.
             target_path = os.path.realpath(link)
             if meta.get("id") and target_path:
@@ -1208,7 +1338,7 @@ class NixAdapter:
             if not os.path.exists(os.path.realpath(link)):
                 raise AdapterError(EXIT_RECOVERY, f"previous generation {target_gen} is broken", reason="generation_broken")
             self.profile.rollback_to(target_gen)
-            meta = _read_kv(link.parent / (link.name + ".meta"))
+            meta = self.profile.read_meta(target_gen)
             target_path = os.path.realpath(link)
             if meta.get("id") and target_path:
                 reserve_ref = Ref(

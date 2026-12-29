@@ -14,6 +14,7 @@ from observer.core import API_VERSION
 from observer.core.adapter import FakeAdapter, Policy
 from observer.core.engine import Observer
 from observer.core.launcher import ObserverLauncher
+from observer.core.migration import plan_migration, export_migration
 from observer.core.errors import InvalidRequest, ObserverError
 from observer.core.paths import Paths
 from observer.core.util import Diagnostics
@@ -59,6 +60,14 @@ def build_parser():
     activate = _add_common(sub.add_parser("activate", help="activate a tested generation"))
     activate.add_argument("id")
     activate.add_argument("--expected-active", default=None)
+    confirm = _add_common(sub.add_parser("confirm", help="promote the active trial after readiness"))
+    confirm.add_argument("id", nargs="?")
+    confirm.add_argument("--timeout", type=float, default=5.0)
+    abort = _add_common(sub.add_parser("abort-trial", help="abort an unconfirmed trial"))
+    abort.add_argument("id", nargs="?")
+    abort.add_argument("--reason", default="operator_abort")
+    recover = _add_common(sub.add_parser("recover", help="recover an interrupted transaction"))
+    recover.add_argument("--keep-trial", action="store_true")
 
     _add_common(sub.add_parser("rollback", help="return to the previous confirmed generation"))
     _add_common(sub.add_parser("health", help="probe the working instance"))
@@ -89,6 +98,13 @@ def build_parser():
     self_cand = _add_common(self_sub.add_parser("candidate", help="stage a packaged Observer slot"))
     self_cand.add_argument("path")
     self_cand.add_argument("--version", default="")
+    migration = _add_common(sub.add_parser("migration", help="inspect or export a legacy installation"))
+    msub = migration.add_subparsers(dest="migration_command")
+    mplan = _add_common(msub.add_parser("plan", help="inspect legacy config without executing it"))
+    mplan.add_argument("source")
+    mexport = _add_common(msub.add_parser("export", help="export a parsed legacy snapshot"))
+    mexport.add_argument("source")
+    mexport.add_argument("destination")
     return parser
 
 
@@ -98,14 +114,18 @@ def _argv_json(argv):
 
 def _make_observer(args, argv):
     paths = Paths(args.root)
-    adapter = FakeAdapter()
+    adapters = {}
     binding = {}
     try:
         from observer.cli import _bindings  # type: ignore
         binding.update(_bindings.get_binding(paths))
+        adapters.update(_bindings.get_adapters(paths))
     except Exception:
         pass
-    return Observer(paths, adapter=adapter, binding=binding)
+    if not adapters:
+        adapters["fake"] = FakeAdapter()
+    observer = Observer(paths, adapters=adapters, binding=binding)
+    return observer
 
 
 def main(argv=None):
@@ -166,6 +186,12 @@ def dispatch(observer, args):
         raise InvalidRequest("candidate subcommand is required", reason="missing_subcommand")
     if args.command == "activate":
         return observer.activate(args.id, expected_active=args.expected_active)
+    if args.command == "confirm":
+        return observer.confirm_ready(args.id, timeout=args.timeout)
+    if args.command == "abort-trial":
+        return observer.abort_trial(args.id, reason=args.reason)
+    if args.command == "recover":
+        return observer.recover(revert_trial=not args.keep_trial)
     if args.command == "rollback":
         return observer.rollback()
     if args.command == "health":
@@ -190,6 +216,12 @@ def dispatch(observer, args):
         return observer.pin(args.id)
     if args.command == "unpin":
         return observer.unpin()
+    if args.command == "migration":
+        if args.migration_command == "plan":
+            return plan_migration(args.source)
+        if args.migration_command == "export":
+            return export_migration(args.source, args.destination)
+        raise InvalidRequest("migration subcommand is required", reason="missing_subcommand")
     if args.command == "self":
         launcher = ObserverLauncher(observer.paths)
         if args.self_command == "status":

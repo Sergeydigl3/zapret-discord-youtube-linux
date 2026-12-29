@@ -241,6 +241,13 @@ class TestListsOnlyUpdate(CoreTestCase):
                          ["googlevideo.com", "ytimg.com", "discord.com", "discord.gg"])
         self.assertEqual(observer.state.generations.get(new_id).verify(), [])
         self.assertEqual(observer.state.generations.get(gen_id).verify(), [])
+        # The lists-only snapshot is a trial until the worker/rules are ready.
+        self.assertTrue(first["trial"])
+        self.assertFalse(first["confirmed"])
+        self.assertEqual(observer.state.pending_id(), new_id)
+        self.assertEqual(observer.state.confirmed_id(), gen_id)
+        observer.confirm_ready(new_id, timeout=0.1)
+        self.assertTrue(observer.state.is_confirmed(new_id))
         # A second lists-only run has nothing left to merge.
         second = observer.update(lists_only=True)
         self.assertEqual(second["action"], "none")

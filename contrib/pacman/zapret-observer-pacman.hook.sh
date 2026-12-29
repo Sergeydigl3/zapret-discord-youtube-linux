@@ -14,9 +14,10 @@ set -u
 OP="${1:-manual}"
 VER="${2:-}"
 case "$OP" in
-    Install|Upgrade) REASON="upgrade" ;;
-    Remove)          REASON="remove" ;;
-    *)               REASON="manual" ;;
+    Install)  REASON="install" ;;
+    Upgrade)  REASON="upgrade" ;;
+    Remove)   REASON="remove" ;;
+    *)        REASON="manual" ;;
 esac
 
 NOTIFY="${ZAPRET_OBSERVER_NOTIFY:-/usr/libexec/zapret-observer/pacman/notify.sh}"

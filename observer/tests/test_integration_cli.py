@@ -36,6 +36,10 @@ class CliTestCase(ObserverTestCase):
         env["OBSERVER_CONFIG_ROOT"] = self.paths.config_root
         env["OBSERVER_CACHE_ROOT"] = self.paths.cache_root
         env["OBSERVER_RUN_ROOT"] = self.paths.run_root
+        # The launcher owns a separate state root (slots, observer-current,
+        # self.json); keep it inside this test's temp dir as well so tests
+        # never read or write the host's /var/lib/zapret-observer.
+        env["OBSERVER_LAUNCHER_STATE_ROOT"] = os.path.join(self.tmp, "launcher")
         env.pop("OBSERVER_NO_SERVICE", None)
         return env
 
