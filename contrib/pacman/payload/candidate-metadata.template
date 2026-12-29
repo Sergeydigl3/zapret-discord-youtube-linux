@@ -1,0 +1,23 @@
+# zapret-observer candidate payload template (pacman adapter, format 1).
+#
+# This file is installed by zapret-observer.install into
+#   /usr/share/zapret-observer/candidate/<candidate-id>/files/
+# together with a generated manifest:
+#
+#   format 1
+#   <kind>\t<path>\t<sha256>\t<size>
+#
+# The payload is the immutable, self-contained copy of the Observer delivery
+# metadata that the launcher may retain/stage outside package files.  It is
+# NOT zapret itself: zapret generations live under /var/lib/zapret/generations
+# and are owned by the observer, never by this package.
+#
+# Fields are advisory metadata for the launcher; the authoritative values
+# (id, source, version, hash, proto) are in the CandidateRef passed by the
+# observer, and the adapter re-verifies every manifest row before staging.
+id=@CANDIDATE_ID@
+source=pacman
+version=@PKGVER@
+proto=1
+payload_format=1
+adapter=pacman

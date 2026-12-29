@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic reconcile of zapret-observer package notifications
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

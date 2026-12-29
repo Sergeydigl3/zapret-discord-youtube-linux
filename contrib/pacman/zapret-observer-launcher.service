@@ -1,0 +1,23 @@
+[Unit]
+Description=zapret-observer launcher (pacman delivery adapter)
+Documentation=file:///usr/share/doc/zapret-observer/README.md
+After=local-fs.target
+Before=zapret.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/zapret-observer/pacman/adapter.sh discover
+# The launcher is not provided by this package; the unit is a placeholder
+# that verifies the adapter is present. The real launcher (observer core)
+# overrides ExecStart or drops its own unit with the same name.
+Restart=on-failure
+RestartSec=2
+# The launcher needs read access to package candidate files and write access
+# to its own state dir; it must never modify /var/lib/zapret/current or
+# /var/lib/zapret/previous except through the observer core.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zapret-observer /run/zapret-observer
+StateDirectory=zapret-observer
+RuntimeDirectory=zapret-observer

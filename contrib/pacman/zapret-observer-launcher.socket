@@ -1,0 +1,9 @@
+[Unit]
+Description=zapret-observer launcher notification socket
+
+[Socket]
+ListenStream=/run/zapret-observer/notify.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

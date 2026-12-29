@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile zapret-observer package notifications (pacman adapter)
+After=local-fs.target
+ConditionPathExists=/var/lib/zapret-observer/notifications
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/zapret-observer/pacman/notify.sh manual
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zapret-observer /run/zapret-observer

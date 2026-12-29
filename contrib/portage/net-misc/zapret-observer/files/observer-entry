@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+# zapret-observer -- per-slot launcher entry for the Portage delivery adapter.
+#
+# Installed by the ebuild at /usr/libexec/zapret-observer/portage/<version>/observer.
+# It resolves the observer package in THIS slot only (never follows
+# /var/lib/zapret-observer/observer-current itself) and runs the Observer CLI.
+# The launcher decides which slot is active; this script just executes one.
+import os
+import sys
+
+_SLOT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SLOT_DIR not in sys.path:
+    sys.path.insert(0, _SLOT_DIR)
+
+try:
+    from cli.main import main
+except ImportError as exc:  # pragma: no cover - broken install
+    sys.stderr.write("zapret-observer: cannot import observer CLI from %s: %s\n" % (_SLOT_DIR, exc))
+    sys.exit(7)
+
+if __name__ == "__main__":
+    sys.exit(main())

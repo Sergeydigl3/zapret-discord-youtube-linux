@@ -1,0 +1,42 @@
+zapret-observer -- Portage delivery adapter (Observer v1)
+=========================================================
+
+This package delivers the Observer v1 code as a *candidate* release.
+It never activates a release and never touches the active zapret.
+
+Slots and paths
+---------------
+
+SLOT is the release major.minor (ver_cut 1-2), so several Observer releases
+can be installed side by side.  Every slot installs into its own directory:
+
+  /usr/libexec/zapret-observer/portage/<version>/   this slot's code + adapter
+  /usr/libexec/zapret-observer/portage/<version>/observer   launcher entry
+  /usr/share/zapret-observer/portage/<version>/meta.json    candidate metadata
+
+The active-pointer is NOT a package path:
+
+  /var/lib/zapret-observer/observer-current -> /usr/libexec/zapret-observer/portage/<version>
+
+pkg_postinst only writes a notification under
+/var/lib/zapret-observer/notifications/ and wakes the launcher.  The launcher
+self-tests the new release and atomically switches observer-current itself.
+
+What this package never touches
+--------------------------------
+
+  /var/lib/zapret/current, /var/lib/zapret/previous, /var/lib/zapret/state,
+  /var/lib/zapret/generations, /Applications/zapret, zapret.service
+
+Keeping the active slot from depclean
+--------------------------------------
+
+Add the package to the world set (this is Portage's depclean protection):
+
+  emerge --ask net-misc/zapret-observer
+
+To pin a specific active slot, add its slot-qualified atom to the world set:
+
+  echo 'net-misc/zapret-observer:1.0' >> /var/lib/portage/world
+
+Then `emerge --depclean` will not remove that slot.
