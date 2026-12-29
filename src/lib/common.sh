@@ -119,6 +119,7 @@ check_nfqws_status() {
 # Остановка всех процессов nfqws
 stop_nfqws() {
     elevate pkill -f nfqws 2>/dev/null || true
+    elevate rm -f "/run/${SERVICE_NAME}.nfqws.pid" 2>/dev/null || true
 }
 
 # -----------------------------------------------------------------------------
@@ -401,10 +402,13 @@ start_nfqws() {
     log "Запуск процесса nfqws..."
     stop_nfqws
     cd "$REPO_DIR" || handle_error "Не удалось перейти в директорию $REPO_DIR"
+    local pid_file="/run/${SERVICE_NAME}.nfqws.pid"
+    elevate rm -f "$pid_file"
 
     local full_params=(
         "$NFQWS_PATH"
         --daemon
+        "--pidfile=$pid_file"
         --dpi-desync-fwmark="$NFT_MARK"
         --qnum="$NFT_QUEUE_NUM"
     )
@@ -413,9 +417,27 @@ start_nfqws() {
         full_params+=($params)
     done
 
-    debug_log "Запуск NFQWS с параметрами: ${full_params[@]}"
+    debug_log "Запуск NFQWS с параметрами: ${full_params[*]}"
     elevate "${full_params[@]}" ||
         handle_error "Ошибка при запуске nfqws"
+
+    # daemon mode returns before nfqws starts serving traffic. The PID file
+    # gives the long-running service process an exact child to supervise.
+    for _ in {1..50}; do
+        local nfqws_pid=""
+        if [[ -r "$pid_file" ]]; then
+            nfqws_pid=$(<"$pid_file")
+        fi
+        if [[ "$nfqws_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$nfqws_pid" 2>/dev/null; then
+            local process_state
+            process_state=$(ps -o stat= -p "$nfqws_pid" 2>/dev/null | tr -d " ")
+            if [[ "$process_state" != Z* ]]; then
+                return 0
+            fi
+        fi
+        sleep 0.1
+    done
+    handle_error "nfqws не создал PID-файл: $pid_file"
 }
 
 # -----------------------------------------------------------------------------
