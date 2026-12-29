@@ -380,10 +380,11 @@ settled:
 
 - **Trust keys and revocation:** key owners, revocation rules, and who signs
   the manifest (TASK §7, pre-release item).
-- **Activation window and restart policy:** `activate`/`confirm` default to a
-  ~5 s readiness wait before promoting or rolling back a trial; the longer
-  observation window, restart limits and non-systemd behaviour are still not
-  fully specified.
+- **Activation window and restart policy:** a plain `observer activate` waits
+  ~5 s for readiness before promoting or rolling back a trial, while
+  `observer confirm --timeout N` uses N (default 5 s); the longer observation
+  window, restart limits and non-systemd behaviour are still not fully
+  specified.
 - **Init support / production bindings:** the CLI binds `systemctl` calls to
   the legacy unit `zapret_discord_youtube`, not `zapret.service`; missing
   `systemctl` leaves service health unknown.  Adapter selection is controlled by
