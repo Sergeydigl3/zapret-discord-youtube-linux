@@ -21,36 +21,39 @@
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = import nixpkgs { inherit system; };
-        version = "1.0.0";
-        observerSrc = ../..;
-        zapretObserver = import ./nix/package.nix {
-          inherit pkgs version observerSrc;
-        };
-      in {
-        packages = {
-          inherit zapretObserver;
-          default = zapretObserver;
-          zapret-observer = zapretObserver;
-        };
+    let
+      version = "1.0.0";
+      observerSrc = ../..;
+      # Per-system outputs: packages.default, packages.zapret-observer,
+      # packages.zapretObserver and a shell check.
+      perSystem = flake-utils.lib.eachDefaultSystem (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          zapretObserver = import ./nix/package.nix {
+            inherit pkgs version observerSrc;
+          };
+        in {
+          packages = {
+            inherit zapretObserver;
+            default = zapretObserver;
+            zapret-observer = zapretObserver;
+          };
 
-        # Compatibility alias for `nix profile install .#zapret-observer`.
-        legacyPackages.zapret-observer = zapretObserver;
-
-        checks.zapret-observer-adapter = pkgs.runCommand "zapret-observer-adapter-check" {
-          nativeBuildInputs = [ pkgs.bash pkgs.python3 ];
-        } ''
-          # Shell-level check only: the adapter's own test suite is run by CI
-          # (ci/observer.sh), which sandboxes the store root itself.
-          test -x ${zapretObserver}/bin/zapret-observer-nix-adapter
-          test -f ${zapretObserver}/share/zapret-observer/nix/adapter.py
-          touch $out
-        '';
-      }) // {
-        nixosModules.zapret-observer = import ./nix/module.nix;
-        nixosModules.default = self.nixosModules.zapret-observer;
-        homeManagerModules.zapret-observer = import ./nix/module.nix;
-      };
+          checks.zapret-observer-adapter = pkgs.runCommand "zapret-observer-adapter-check" {
+            nativeBuildInputs = [ pkgs.bash pkgs.python3 ];
+          } ''
+            # Shell-level check only: the adapter's own test suite is run by CI
+            # (ci/observer.sh), which sandboxes the store root itself.
+            test -x ${zapretObserver}/bin/zapret-observer-nix-adapter
+            test -f ${zapretObserver}/share/zapret-observer/nix/adapter.py
+            touch $out
+          '';
+        });
+    in
+    perSystem // {
+      # Module outputs are system-independent.
+      nixosModules.zapret-observer = import ./nix/module.nix;
+      nixosModules.default = self.nixosModules.zapret-observer;
+      homeManagerModules.zapret-observer = import ./nix/module.nix;
+    };
 }

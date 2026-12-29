@@ -76,15 +76,18 @@ Platform adapters (sources and commands in [contrib/README.md](../contrib/README
 - **pacman:** build `contrib/pacman` with `makepkg -si`. The package installs
   the pkgdir candidate payload, the six-operation adapter and a PostTransaction
   hook that only notifies the launcher.
-- **Nix:** install the adapter/flake from `contrib/nix` (see
-  [contrib/README.md](../contrib/README.md) for the current state of the flake
-  and NixOS module).
+- **Nix:** `nix profile install .#zapret-observer` from `contrib/nix`, or
+  `nixos-rebuild switch --flake .#host` / `home-manager switch` with the
+  `zapret-observer` module (`services.zapret-observer.enable = true`). The
+  module ships the CLI (`zapret-observer`) and the adapter
+  (`zapret-observer-nix-adapter`); see [contrib/README.md](../contrib/README.md).
 
 First start: Observer creates `/var/lib/zapret` and `/var/lib/zapret-observer`
 skeletons, checks the manifest, builds the first generation and runs its test
-protocol. Until a generation is confirmed, `status` reports
-`not_initialized`; if the trusted source is unreachable and no snapshot exists,
-no firewall rules are installed.
+protocol. Until a generation is confirmed, the target design reports
+`not_initialized` (the current core reports `no_data` with null `zapret`
+fields); if the trusted source is unreachable and no snapshot exists, no
+firewall rules are installed.
 
 After the first run, zapret boots from the last confirmed local snapshot even if
 the Observer is not running and the source is unreachable.
@@ -157,7 +160,7 @@ observer update --lists-only --json
 observer candidate add --source pacman --version 1.0.0 --json
 observer candidate list --json
 observer candidate test <ID> --profile home --json
-observer activate <ID> --expected-active Z1 --json   # 3 if active changed
+observer activate <ID> --expected-active Z1 --json   # 6 if active changed
 observer candidate remove <ID> --json                # never active/previous
 
 # Observation and strategy comparison (no traffic switch).
@@ -180,7 +183,9 @@ observer rollback --json
 
 The stable launcher provides `observer self status` and `observer self rollback`
 even when the new Observer refuses to start. They are launcher commands, not
-part of the Observer core CLI shown by `observer --help` (see §8).
+part of the Observer core CLI shown by `observer --help` (see §8). The current
+core CLI accepts only the subcommands listed above; a `self` subcommand is
+rejected as an invalid choice until the launcher dispatch is wired.
 
 ### Exit codes
 
@@ -335,13 +340,15 @@ settled:
   `zapret-observer.service` runs separately.
 - **Narrow system helper:** exact privilege boundary for the unprivileged
   Observer to request an activation.
-- **Launcher/compat layer:** the `observer self status` / `observer self rollback`
-  commands, the `/var/lib/zapret-observer/observer-current` pointer and the
-  systemd units are launcher-owned and were not complete in the Observer
-  core CLI when this document was written.
-- **Nix flake/module:** real-nix integration (actual store, profile generation
-  switch) could not be exercised in this environment; the adapter was tested
-  against a sandboxed store layout.
+- **Launcher/self-command layer:** `observer self status` and `observer self
+  rollback` are specified as stable launcher commands, but the current core
+  `observer --help` does not list a `self` subcommand; the launcher, the
+  `/var/lib/zapret-observer/observer-current` pointer and the canonical
+  systemd units remain to be wired in the launcher/observer tree.
+- **Nix module:** the module wires a timer and an `update` oneshot; the flake
+  and module evaluate under nix-instantiate, but the adapter's
+  profile-generation switch and GC roots were exercised only against a
+  sandboxed store layout with a fake `nix` binary, not a live `/nix/store`.
 - **Portage SLOT granularity:** major.minor slots are implemented; the design
   text also mentions `SLOT=0`. TASK's per-release slot wins here.
 - **pacman unit snippets** are placeholders (their `ExecStart` is owned by the

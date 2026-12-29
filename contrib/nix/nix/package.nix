@@ -38,14 +38,14 @@ in pkgs.stdenv.mkDerivation {
 
     # Stable launcher for the Observer CLI.
     mkdir -p $out/bin
-    cat > $out/bin/zapret-observer <<'EOF'
-    #!/usr/bin/env bash
-    set -euo pipefail
-    exec "\${PYTHON:-${pkgs.python3}/bin/python3}" -m observer.cli.main "\$@"
+    cat > $out/bin/zapret-observer <<EOF
+    #!${pkgs.python3}/bin/python3
+    import os, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "zapret-observer"))
+    from observer.cli.main import main
+    sys.exit(main())
     EOF
     chmod +x $out/bin/zapret-observer
-    wrapProgram $out/bin/zapret-observer \
-      --prefix PYTHONPATH : "$out/lib/zapret-observer"
 
     # Nix delivery adapter (six operations; dedicated profile generations).
     mkdir -p $out/share/zapret-observer/nix $out/bin
