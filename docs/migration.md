@@ -9,8 +9,10 @@ way back until a migrated generation is confirmed.
 
 Implementation: `observer/core/migration.py` (stdlib only).  Tests:
 `observer/tests/test_migration.py` (`python3 -W error::ResourceWarning -m
-unittest observer.tests.test_migration -v`).  The CLI wrapper is wired
-separately; the functions return plain dicts ready for `--json`.
+unittest observer.tests.test_migration -v`).  The CLI exposes
+`observer migration plan <source> --json` and
+`observer migration export <source> <destination> --json`; the functions
+return plain dicts ready for `--json`.
 
 ## API
 
@@ -126,10 +128,11 @@ PYTHONPATH=. python3 -c "import json; from observer.core.migration import plan_m
 PYTHONPATH=. python3 -c "import json; from observer.core.migration import export_migration; print(json.dumps(export_migration('/Applications/zapret', '/var/tmp/zapret-migration'), indent=2))"
 ```
 
-The CLI wiring is owned separately; once connected these map to the
-`observer migration plan --source ...` / `observer migration export --source ...
---destination ... --json` commands, with `InvalidRequest` producing exit code
-`2` and a JSON error object.
+The CLI is wired and takes positional arguments:
+`observer migration plan <source> --json` and
+`observer migration export <source> <destination> --json`.  `InvalidRequest`
+maps to exit code `2` and a JSON error object; `export_migration` returns
+non-zero for an unsafe/invalid plan or destination.
 
 ## From export to a first generation
 
