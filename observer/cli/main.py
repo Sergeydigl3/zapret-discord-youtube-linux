@@ -13,6 +13,7 @@ import sys
 from observer.core import API_VERSION
 from observer.core.adapter import FakeAdapter, Policy
 from observer.core.engine import Observer
+from observer.core.launcher import ObserverLauncher
 from observer.core.errors import InvalidRequest, ObserverError
 from observer.core.paths import Paths
 from observer.core.util import Diagnostics
@@ -77,6 +78,17 @@ def build_parser():
     pin = _add_common(sub.add_parser("pin", help="pin a generation against automatic replacement"))
     pin.add_argument("id")
     _add_common(sub.add_parser("unpin", help="return to automatic mode"))
+
+    self_cmd = _add_common(sub.add_parser("self", help="manage the Observer launcher slot"))
+    self_sub = self_cmd.add_subparsers(dest="self_command")
+    _add_common(self_sub.add_parser("status", help="show active Observer slot"))
+    self_rollback = _add_common(self_sub.add_parser("rollback", help="return to previous Observer slot"))
+    self_rollback.add_argument("--previous", default=None)
+    self_select = _add_common(self_sub.add_parser("select", help="select and self-test an Observer slot"))
+    self_select.add_argument("slot")
+    self_cand = _add_common(self_sub.add_parser("candidate", help="stage a packaged Observer slot"))
+    self_cand.add_argument("path")
+    self_cand.add_argument("--version", default="")
     return parser
 
 
@@ -178,6 +190,17 @@ def dispatch(observer, args):
         return observer.pin(args.id)
     if args.command == "unpin":
         return observer.unpin()
+    if args.command == "self":
+        launcher = ObserverLauncher(observer.paths)
+        if args.self_command == "status":
+            return launcher.self_status()
+        if args.self_command == "candidate":
+            return launcher.self_candidate(args.path, args.version)
+        if args.self_command == "select":
+            return launcher.self_select(args.slot)
+        if args.self_command == "rollback":
+            return launcher.self_rollback()
+        raise InvalidRequest("self subcommand is required", reason="missing_subcommand")
     raise InvalidRequest("unknown command: %s" % args.command, reason="unknown_command")
 
 

@@ -47,6 +47,31 @@ class Paths:
     def state(self):
         return os.path.join(self.root, "state")
 
+    @property
+    def observer_state(self):
+        configured = os.environ.get("OBSERVER_LAUNCHER_STATE_ROOT")
+        if configured:
+            return configured
+        if self.root != DEFAULT_STATE_ROOT:
+            return os.path.join(self.root, "observer-site")
+        return "/var/lib/zapret-observer"
+
+    @property
+    def observer_current(self):
+        return os.path.join(self.observer_state, "observer-current")
+
+    @property
+    def observer_self_file(self):
+        return os.path.join(self.observer_state, "self.json")
+
+    @property
+    def observer_slots(self):
+        return os.path.join(self.observer_state, "slots")
+
+    @property
+    def notifications(self):
+        return os.path.join(self.observer_state, "notifications")
+
     def state_file(self, *parts):
         return os.path.join(self.state, *parts)
 
@@ -142,6 +167,9 @@ class Paths:
             self.run_root,
         ):
             os.makedirs(directory, exist_ok=True)
+        os.makedirs(self.observer_state, exist_ok=True)
+        os.makedirs(self.notifications, exist_ok=True)
+        os.makedirs(self.observer_slots, exist_ok=True)
 
     def to_dict(self):
         return {

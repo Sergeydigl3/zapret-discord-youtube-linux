@@ -167,5 +167,17 @@ class TestCliExitCodes(CliTestCase):
         self.assertEqual(payload.get("generations"), [])
 
 
+class TestCliLauncher(CliTestCase):
+    def test_self_status_on_empty_launcher_is_zero(self):
+        proc, payload = self.json_cli("--json", "self", "status")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(payload["api"], 1)
+        self.assertIsNone(payload["active"])
+
+    def test_self_without_subcommand_is_exit_2(self):
+        proc, payload = self.json_cli("--json", "self")
+        self.assertEqual(proc.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -371,6 +371,9 @@ class Observer:
             "pin": pin,
             "state_root": self.paths.root,
         }
+        if active is None and health == "unknown" and reason == "no_data":
+            reason = "not_initialized"
+            result["reason"] = reason
         if recovered.get("recovered"):
             result["recovered"] = recovered
         if self.state.tx.exists():
