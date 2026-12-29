@@ -1,0 +1,149 @@
+# Maintainer: zapret-discord-youtube-linux contributors
+# pacman delivery adapter for Observer v1 (see contrib/pacman/README.md).
+#
+# This package owns ONLY the delivery of the Observer candidate:
+#   - the adapter implementation (python) + shell wrappers,
+#   - the pacman hook that notifies the observer launcher,
+#   - tmpfiles and systemd snippets for the launcher/observer.
+#
+# It does NOT own zapret, its generations, or the observer's pointers:
+#   /var/lib/zapret/current, /var/lib/zapret/previous, /var/lib/zapret/state,
+#   /var/lib/zapret/generations are created and owned by the observer.
+#   Those paths must never appear in this package's file list.
+
+pkgname=zapret-observer
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Observer v1 pacman delivery adapter for zapret-discord-youtube-linux"
+arch=('any')
+url="https://github.com/zavorateam/zapret-discord-youtube-linux"
+license=('MIT')
+depends=('python' 'systemd' 'systemd-tmpfiles')
+optdepends=('pacman>=6.0')
+provides=('zapret-observer-adapter')
+conflicts=('zapret-observer-adapter')
+backup=()
+options=('!strip' '!debug')
+
+# Source tree of this adapter lives in contrib/pacman.  When building from a
+# git checkout, point PACMAN_ADAPTER_SRC at it; otherwise it is resolved
+# relative to this PKGBUILD.
+_pkg_src="${PACMAN_ADAPTER_SRC:-$startdir}"
+if [[ ! -d "$_pkg_src/zapret-observer-adapter" ]]; then
+    _pkg_src="$startdir/.."
+fi
+
+source=()
+noextract=()
+sha256sums=()
+
+# Resolve the observer/ source tree from the checkout that holds contrib/pacman.
+# The payload embeds a snapshot of it so the installed candidate is a real,
+# self-contained Observer CLI (no runtime dependency on the checkout or on
+# package files that a later upgrade replaces).
+_observer_src() {
+    local candidate
+    for candidate in \
+        "${PACMAN_OBSERVER_SRC:-}" \
+        "$_pkg_src/../../observer" \
+        "$_pkg_src/../observer" \
+        "$_pkg_src/observer"; do
+        if [[ -n "$candidate" && -f "$candidate/core/adapter.py" && -f "$candidate/cli/main.py" ]]; then
+            printf '%s\n' "$(cd -- "$candidate" && pwd)"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Build the candidate payload tree + manifest for this package version.
+# The payload is the real Observer CLI snapshot plus delivery metadata; it is
+# NOT zapret itself.
+prepare() {
+    local cand="$srcdir/candidate/$pkgname-$pkgver"
+    local obs
+    if ! obs="$(_observer_src)"; then
+        error "observer/ source tree not found; set PACMAN_OBSERVER_SRC to the checkout"
+        return 1
+    fi
+    rm -rf -- "$srcdir/candidate"
+    mkdir -p -- "$cand/files/observer-pkg"
+
+    # Delivery metadata (advisory; adapter re-verifies the manifest).
+    sed -e "s/@CANDIDATE_ID@/$pkgname-$pkgver/g" \
+        -e "s/@PKGVER@/$pkgver/g" \
+        "$_pkg_src/payload/candidate-metadata.template" > "$cand/files/candidate-metadata"
+
+    # Real Observer CLI snapshot: the whole observer/ package minus tests and
+    # bytecode.  It is self-contained: no runtime import from the checkout or
+    # from package files that a later upgrade replaces.
+    cp -a -- "$obs" "$cand/files/observer-pkg/observer"
+    rm -rf -- "$cand/files/observer-pkg/observer/tests"
+    find "$cand/files/observer-pkg" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$cand/files/observer-pkg" -name '*.pyc' -delete 2>/dev/null || true
+
+    # Launcher entrypoint: handles --version for the self-test and forwards
+    # everything else to observer.cli.main from the snapshot.
+    install -m 0755 "$_pkg_src/payload/observer-entry" "$cand/files/observer"
+
+    bash "$_pkg_src/payload/make-manifest.sh" "$cand"
+}
+
+package() {
+    local cand="$srcdir/candidate/$pkgname-$pkgver"
+
+    # Adapter implementation (delivery contract: discover/retain/prepare/
+    # select/restore/release).
+    install -d "$pkgdir/usr/libexec/zapret-observer/pacman"
+    install -m 0755 "$_pkg_src/zapret-observer-adapter/adapter.py" \
+        "$pkgdir/usr/libexec/zapret-observer/pacman/adapter.py"
+    for w in adapter discover retain prepare select restore release; do
+        install -m 0755 "$_pkg_src/zapret-observer-adapter/$w.sh" \
+            "$pkgdir/usr/libexec/zapret-observer/pacman/$w.sh"
+    done
+    install -m 0755 "$_pkg_src/zapret-observer-adapter/notify.sh" \
+        "$pkgdir/usr/libexec/zapret-observer/pacman/notify.sh"
+    install -m 0755 "$_pkg_src/zapret-observer-adapter/wake.sh" \
+        "$pkgdir/usr/libexec/zapret-observer/pacman/wake.sh"
+
+    # Candidate payload (read-only to the launcher; verified by adapter).
+    install -d "$pkgdir/usr/share/zapret-observer/candidate/$pkgname-$pkgver"
+    cp -a -- "$cand/files" "$pkgdir/usr/share/zapret-observer/candidate/$pkgname-$pkgver/files"
+    install -m 0644 "$cand/manifest" \
+        "$pkgdir/usr/share/zapret-observer/candidate/$pkgname-$pkgver/manifest"
+    install -m 0644 "$cand/manifest.sha256" \
+        "$pkgdir/usr/share/zapret-observer/candidate/$pkgname-$pkgver/manifest.sha256"
+
+    # pacman hook: notification only (no systemctl, no restart, no select).
+    install -d "$pkgdir/usr/share/libalpm/hooks"
+    install -m 0644 "$_pkg_src/zapret-observer.hook" \
+        "$pkgdir/usr/share/libalpm/hooks/zapret-observer.hook"
+    install -d "$pkgdir/usr/share/libalpm/scripts"
+    install -m 0755 "$_pkg_src/zapret-observer-pacman.hook.sh" \
+        "$pkgdir/usr/share/libalpm/scripts/zapret-observer-pacman.hook.sh"
+
+    # tmpfiles: adapter-owned runtime/state directories only.
+    install -D -m 0644 "$_pkg_src/zapret-observer.tmpfiles.conf" \
+        "$pkgdir/usr/lib/tmpfiles.d/zapret-observer-pacman.conf"
+
+    # systemd snippets that actually work without the launcher's private
+    # internals: the sync timer only wakes the launcher (SIGUSR1 to the
+    # verified launcher.pid) so a missed package notification is reconciled.
+    # The real service units (zapret-observer.service, zapret.service) are
+    # owned by the launcher/observer, not by this package; no placeholder
+    # launcher unit is shipped.
+    install -d "$pkgdir/usr/lib/systemd/system"
+    install -m 0644 "$_pkg_src/zapret-observer-pacman-sync.service" \
+        "$pkgdir/usr/lib/systemd/system/zapret-observer-pacman-sync.service"
+    install -m 0644 "$_pkg_src/zapret-observer-pacman-sync.timer" \
+        "$pkgdir/usr/lib/systemd/system/zapret-observer-pacman-sync.timer"
+
+    # Example candidate ref for launcher integration/tests.
+    install -d "$pkgdir/usr/share/zapret-observer/pacman"
+    install -m 0644 "$_pkg_src/ref.example" \
+        "$pkgdir/usr/share/zapret-observer/pacman/ref.example"
+
+    # Install script: only reloads/notifies; never touches zapret.service.
+    install -D -m 0644 "$_pkg_src/zapret-observer.install" \
+        "$pkgdir/usr/share/zapret-observer/pacman/install-script"
+}

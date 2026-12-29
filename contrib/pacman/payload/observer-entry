@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# zapret-observer -- payload CLI entrypoint (pacman delivery adapter).
+#
+# This is the real Observer CLI, installed as an immutable snapshot inside the
+# candidate payload:
+#
+#   <slot>/observer                      this file (executable)
+#   <slot>/observer-pkg/observer/...     snapshot of the checkout's observer/
+#   <slot>/meta.json                     launcher metadata (api/version/entrypoint)
+#
+# It never imports the observer package from the package tree or from the
+# checkout at runtime: a candidate is self-contained, so a copy staged after a
+# package upgrade keeps running after the package (or its candidate dir) is
+# upgraded or removed.  Only stdlib Python is required.
+#
+# Commands:
+#   observer --version        launcher self-test; prints "observer <version>"
+#   observer <command> ...    forwarded to observer.cli.main
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# The snapshot is <slot>/observer-pkg/observer (a regular package).
+_SRC = os.path.join(_HERE, "observer-pkg")
+_VERSION_FILE = os.path.join(_HERE, "meta.json")
+
+
+def _version():
+    import json
+
+    try:
+        with open(_VERSION_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("version"):
+            return str(data["version"])
+    except (OSError, ValueError):
+        pass
+    # Un-staged payload: meta.json is written by the adapter when it stages
+    # the slot; fall back to the candidate metadata shipped in files/.
+    try:
+        with open(os.path.join(_HERE, "files", "candidate-metadata"), "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("version="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _bootstrap():
+    # The snapshot lives at <slot>/observer-pkg/observer (a regular package).
+    # Put <slot>/observer-pkg on sys.path so "import observer" resolves there,
+    # and drop _HERE so a file named observer.py cannot shadow the package.
+    sys.path[:] = [p for p in sys.path
+                   if os.path.abspath(p or os.getcwd()) not in (_HERE, _SRC)]
+    if _SRC not in sys.path:
+        sys.path.insert(0, _SRC)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "--version":
+        sys.stdout.write("observer %s\n" % _version())
+        return 0
+    _bootstrap()
+    try:
+        from observer.cli.main import main as cli_main
+    except Exception as exc:  # broken install
+        sys.stderr.write("zapret-observer: cannot import observer CLI from %s: %s\n" % (_SRC, exc))
+        return 7
+    return cli_main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

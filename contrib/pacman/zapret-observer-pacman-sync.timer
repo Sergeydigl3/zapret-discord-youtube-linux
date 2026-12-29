@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic reconcile wake-up for the zapret-observer launcher
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

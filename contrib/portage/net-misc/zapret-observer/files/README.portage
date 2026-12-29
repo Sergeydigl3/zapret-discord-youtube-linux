@@ -1,0 +1,53 @@
+zapret-observer -- Portage delivery adapter (Observer v1)
+=========================================================
+
+This package delivers the Observer v1 code as a *candidate* release.
+It never activates a release and never touches the active zapret.
+Observer delivery (Portage SLOT) and the zapret generation switch are
+separate cycles: activating a zapret generation does not switch the
+observer-current pointer.
+
+Slots and paths
+---------------
+
+SLOT is the full package version (SLOT="${PV}"), so every release -- every
+patch release too (1.0.0 and 1.0.1) -- is a separate slot with its own path.
+Several Observer releases can be installed side by side:
+
+  /usr/libexec/zapret-observer/portage/<version>/               this slot's dir
+  /usr/libexec/zapret-observer/portage/<version>/observer        launcher entry (CLI)
+  /usr/libexec/zapret-observer/portage/<version>/lib/observer/   importable package
+  /usr/libexec/zapret-observer/portage/<version>/adapter/adapter.py
+  /usr/libexec/zapret-observer/portage/<version>/SLOT            exact version
+  /usr/share/zapret-observer/portage/<version>/meta.json         candidate metadata
+
+The active pointer is NOT a package path:
+
+  /var/lib/zapret-observer/observer-current -> /usr/libexec/zapret-observer/portage/<version>
+
+The installed entry resolves THIS slot's package from <slot>/lib (never
+another slot or PYTHONPATH) and answers `observer --version` for the launcher
+self-test; any other argument goes to the Observer CLI.
+
+pkg_postinst only writes a notification under
+/var/lib/zapret-observer/notifications/ and wakes the launcher.  The launcher
+self-tests the new release and atomically switches observer-current itself.
+
+What this package never touches
+--------------------------------
+
+  /var/lib/zapret/current, /var/lib/zapret/previous, /var/lib/zapret/state,
+  /var/lib/zapret/generations, /Applications/zapret, zapret.service
+
+Keeping the active slot from depclean
+--------------------------------------
+
+Add the package to the world set (this is Portage's depclean protection):
+
+  emerge --ask net-misc/zapret-observer
+
+To pin a specific active slot, add its slot-qualified atom to the world set:
+
+  echo 'net-misc/zapret-observer:1.0.0' >> /var/lib/portage/world
+
+Then `emerge --depclean` will not remove that slot.

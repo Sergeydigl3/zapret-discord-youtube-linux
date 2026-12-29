@@ -1,0 +1,12 @@
+[Unit]
+Description=Wake zapret-observer launcher to reconcile package notifications (pacman adapter)
+After=local-fs.target
+ConditionPathExists=/var/lib/zapret-observer/launcher.pid
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/zapret-observer/pacman/wake.sh
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zapret-observer /run/zapret-observer

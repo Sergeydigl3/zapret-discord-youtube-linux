@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = zapret-observer
+
+[Action]
+Description = Notifying zapret-observer launcher about candidate package change...
+When = PostTransaction
+Exec = /usr/share/libalpm/scripts/zapret-observer-pacman.hook.sh %o %v

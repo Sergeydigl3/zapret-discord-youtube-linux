@@ -1,0 +1,13 @@
+# Example CandidateRef for the pacman adapter (Observer v1).
+# Pass to: adapter.sh retain|prepare|select|release --ref-file ref.example
+# The values below describe a payload that the package installs under
+# /usr/share/zapret-observer/candidate/<id>/ (manifest + files/).
+id=zapret-observer-1.0.0
+source=pacman
+version=1.0.0
+hash=0000000000000000000000000000000000000000000000000000000000000000
+manifest_hash=0000000000000000000000000000000000000000000000000000000000000000
+proto=1
+provenance=pacman-package
+issued_at=2026-12-29T00:00:00Z
+expires_at=2027-12-29T00:00:00Z
