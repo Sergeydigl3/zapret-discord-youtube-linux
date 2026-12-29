@@ -424,14 +424,27 @@ settled:
   `FakeAdapter`, `health.py`, `lists.py`, `tx.py` transaction marker,
   `paths.py` layout, `lock.py`, `errors.py` exit-code mapping).
 - CLI: `observer/cli/main.py` (`dispatch` and JSON/text rendering),
-  `observer/cli/observer.py` (executable entry point).
-- Tests: `observer/tests/test_core*.py`, `observer/tests/test_integration*.py`;
+  `observer/cli/observer.py` (executable entry point),
+  `observer/cli/_bindings.py` (production adapter/service bindings).
+- Production bindings: the CLI loads delivery adapters from the checkout's
+  `contrib/{portage,pacman,nix}` paths (or `OBSERVER_ADAPTER_ROOT/<name>/adapter.py`
+  with classes `Adapter`, `PacmanAdapter`, `NixAdapter`).  `OBSERVER_ADAPTERS`
+  limits the set (comma-separated); with none configured all discovered
+  adapters are loaded and the first (`portage`, then `pacman`, then `nix`) is
+  the engine's default for `update`.  A missing path or import failure is
+  skipped; if nothing is available the CLI still creates a `fake` adapter (so
+  status reports `adapter: fake` and `update --check` reports no candidate)
+  rather than failing loudly.  Without `systemctl`, `worker`/`rules` are
+  reported from generation metadata or as unknown/not_running.
+- Tests: `observer/tests/test_*.py` (including `test_launcher.py`,
+  `test_migration.py`, `test_production_bindings.py`, `test_integration_trial.py`);
   adapter suites in `contrib/*/tests/`; run everything with `ci/observer.sh`
   (`--unit-only`, `--no-contrib`, `-v`). The harness uses an isolated temporary
   state root and never touches the host store.
 - Isolation knobs: `OBSERVER_STATE_ROOT`, `OBSERVER_CONFIG_ROOT`,
-  `OBSERVER_CACHE_ROOT`, `OBSERVER_RUN_ROOT`, `OBSERVER_NO_SERVICE`; adapters
-  add `ZAPRET_OBSERVER_*` variables (see each adapter's `README`/`--help`).
+  `OBSERVER_CACHE_ROOT`, `OBSERVER_RUN_ROOT`, `OBSERVER_NO_SERVICE`,
+  `OBSERVER_LAUNCHER_STATE_ROOT`, `OBSERVER_ADAPTERS`, `OBSERVER_ADAPTER_ROOT`;
+  adapters add `ZAPRET_OBSERVER_*` variables (see each adapter's `README`/`--help`).
 - State layout: `/var/lib/zapret/generations/<id>/`, `current` and `previous`
   relative symlinks, `state/{current.json,previous.json,journal.jsonl,history.json,
   transaction.json,lock,reports/<id>.json,quarantine/<id>.json,health.json}`,
