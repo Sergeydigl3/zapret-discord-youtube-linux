@@ -179,8 +179,11 @@ run_zapret_command() {
     echo ""
     echo "zapret запущен. Нажмите Ctrl+C для завершения..."
     trap 'stop_zapret; exit 0' SIGTERM SIGINT
-    sleep infinity &
-    wait
+    if ! wait_for_nfqws "/run/${SERVICE_NAME}.nfqws.pid"; then
+        echo "Ошибка: процесс nfqws завершился; служба будет перезапущена systemd." >&2
+        stop_zapret
+        return 1
+    fi
 }
 
 # Запуск демона (вызывается из сервиса)

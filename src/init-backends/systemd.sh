@@ -36,6 +36,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Restart=on-failure
+RestartSec=5s
 WorkingDirectory=$absolute_homedir_path
 User=root
 ExecStart=/usr/bin/env bash $absolute_service_script_path daemon
