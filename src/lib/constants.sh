@@ -31,6 +31,8 @@ IPT_TABLE="mangle"
 LOADED="Loaded (Ipset + Lists)"
 ANY="Any (Весь траффик)"
 NONE="None (Только Lists)"
+# Актуальный список ipset (тот же, что скачивает service.bat в Windows-версии)
+IPSET_URL="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt"
 
 # GameFilter
 GAME_FILTER_PORTS="1024-65535"
